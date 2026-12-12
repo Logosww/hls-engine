@@ -366,6 +366,7 @@ pub enum ClearContainer {
 }
 /// Resource bytes never appear in Debug or serialization. Owned bytes are wiped on drop.
 pub struct ClearResource {
+    raw_len: u64,
     provenance: Arc<()>,
     bytes: Zeroizing<Vec<u8>>,
     request: ResourceRequest,
@@ -542,7 +543,7 @@ impl ResourceSession {
         source: Arc<dyn Source>,
         request: ResourceRequest,
         cached: &mut Option<ClearResource>,
-    ) -> ResourceResult<()> {
+    ) -> ResourceResult<u64> {
         let result = async {
             self.check()?;
             let same_context = cached.as_ref().is_some_and(|old|
@@ -552,7 +553,7 @@ impl ResourceSession {
                 && old.request.resource.slot().epoch() == request.resource.slot().epoch());
             let mut resolved = None;
             if same_context {
-                if request.resource.keys().is_clear() { return self.check(); }
+                if request.resource.keys().is_clear() { return self.check().map(|_| 0); }
                 let waiter = self.keys.try_resolve(request.resource.clone()).map_err(ResourceError::from_key)?;
                 let key = tokio::select! {
                     biased;
@@ -567,13 +568,15 @@ impl ResourceSession {
                 if old.key_reference.as_ref() == Some(key.reference())
                     && old.key_version.as_ref() == Some(key.version())
                     && old.resolve_revision == Some(key.resolve_revision()) {
-                    return self.check();
+                    return self.check().map(|_| 0);
                 }
                 resolved = Some(key);
             }
             *cached = None;
-            *cached = Some(self.read_inner(source, &request, resolved, None).await?);
-            Ok(())
+            let resource = self.read_inner(source, &request, resolved, None).await?;
+            let len = resource.raw_len;
+            *cached = Some(resource);
+            Ok(len)
         }.await;
         result.map_err(|e: ResourceError| e.at(&request))
     }
@@ -686,6 +689,7 @@ impl ResourceSession {
             self.record_recovery_key(&request.resource, key)
                 .map_err(ResourceError::from_key)?;
         }
+        let raw_len = bytes.len() as u64;
         let iv = key
             .as_ref()
             .map(|key| match key.reference().explicit_iv() {
@@ -720,6 +724,7 @@ impl ResourceSession {
         self.check()?;
         self.check()?;
         Ok(ClearResource {
+            raw_len,
             provenance: self.provenance.clone(),
             bytes,
             request: request.clone(),
@@ -814,6 +819,13 @@ pub(crate) enum EncodedResource {
     },
 }
 impl EncodedResource {
+    pub(crate) fn raw_len(&self) -> u64 {
+        match self {
+            Self::Clear(v) => v.raw_len,
+            Self::Samples { bytes, .. } => bytes.len() as u64,
+        }
+    }
+
     pub(crate) fn bytes(&self) -> &[u8] {
         match self {
             Self::Clear(v) => v.bytes(),
@@ -925,12 +937,13 @@ impl ResourceSession {
             request: Box::new(request),
         })
     }
+    /// Raw bytes newly loaded, or zero on a cache hit.
     pub(crate) async fn read_encoded_map(
         &self,
         source: Arc<dyn Source>,
         request: ResourceRequest,
         cached: &mut Option<EncodedResource>,
-    ) -> ResourceResult<()> {
+    ) -> ResourceResult<u64> {
         if sample_method(&request) {
             if cached.as_ref().is_some_and(|v| {
                 matches!(v, EncodedResource::Samples { .. })
@@ -940,10 +953,12 @@ impl ResourceSession {
                         == request.resource.slot().generation()
                     && v.request().resource.slot().epoch() == request.resource.slot().epoch()
             }) {
-                return self.check();
+                return self.check().map(|_| 0);
             }
-            *cached = Some(self.read_encoded(source, request).await?);
-            return Ok(());
+            let resource = self.read_encoded(source, request).await?;
+            let len = resource.raw_len();
+            *cached = Some(resource);
+            return Ok(len);
         }
         let mut clear = match cached.take() {
             Some(EncodedResource::Clear(v)) => Some(*v),

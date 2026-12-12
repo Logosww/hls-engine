@@ -4,6 +4,9 @@ use std::task::Poll;
 use zeroize::Zeroizing;
 
 type DownloadResult = ResourceResult<Zeroizing<Vec<u8>>>;
+fn buffered(result: &DownloadResult) -> u64 {
+    result.as_ref().map_or(0, |bytes| bytes.len() as u64)
+}
 enum DownloadState {
     // The mutex makes the scheduler Sync while Engine is borrowed by output
     // callbacks. Only the owning writer polls these futures, through &mut self.
@@ -18,11 +21,50 @@ struct Download {
 
 /// Speculative transport state is owned by the writer future and never archived.
 /// Descriptors stay in the admission queue until normal ordered consumption.
-#[derive(Default)]
 pub(super) struct Downloads {
+    shared: Arc<Shared>,
     slots: Vec<Download>,
 }
+impl Drop for Downloads {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
 impl Downloads {
+    pub(super) fn new(session: &SessionCore) -> Self {
+        Self {
+            shared: session.shared.clone(),
+            slots: vec![],
+        }
+    }
+    pub(super) fn clear(&mut self) {
+        if self.slots.is_empty() {
+            return;
+        }
+        {
+            let stats = &mut self.shared.inner.lock().unwrap().downloads;
+            *stats = EngineDownloadStats {
+                peak_buffered_bytes: stats.peak_buffered_bytes,
+                ..Default::default()
+            };
+        }
+        // A source future's destructor may re-enter the handle.
+        self.slots.clear();
+    }
+    fn remove(&mut self, index: usize) -> DownloadState {
+        let slot = self.slots.remove(index);
+        let stats = &mut self.shared.inner.lock().unwrap().downloads;
+        stats.reserved_bytes -= slot.reserved;
+        match &slot.state {
+            DownloadState::Pending(_) => stats.in_flight -= 1,
+            DownloadState::Ready(result) => {
+                stats.ready -= 1;
+                stats.buffered_bytes -= buffered(result);
+            }
+        }
+        slot.state
+    }
+
     fn reserved(&self) -> u64 {
         self.slots.iter().map(|slot| slot.reserved).sum()
     }
@@ -44,6 +86,10 @@ impl Downloads {
                 resources.download(source, &request).await
             }))),
         });
+        // Admission has already checked the combined reservation against the limit.
+        let stats = &mut self.shared.inner.lock().unwrap().downloads;
+        stats.in_flight += 1;
+        stats.reserved_bytes += reserved;
         Ok(())
     }
     pub(super) async fn read(
@@ -67,7 +113,7 @@ impl Downloads {
             while self.slots.len() >= session.options.download_concurrency
                 || reserved > limit - self.reserved()
             {
-                self.slots.pop();
+                self.remove(self.slots.len() - 1);
             }
             self.enqueue(session, input, descriptor.clone(), reserved)?;
         }
@@ -106,7 +152,13 @@ impl Downloads {
                 if let DownloadState::Pending(future) = &mut slot.state
                     && let Poll::Ready(result) = future.get_mut().unwrap().as_mut().poll(cx)
                 {
+                    let bytes = buffered(&result);
                     slot.state = DownloadState::Ready(result);
+                    let stats = &mut self.shared.inner.lock().unwrap().downloads;
+                    stats.in_flight -= 1;
+                    stats.ready += 1;
+                    stats.buffered_bytes += bytes;
+                    stats.peak_buffered_bytes = stats.peak_buffered_bytes.max(stats.buffered_bytes);
                 }
             }
             let index = self
@@ -115,7 +167,7 @@ impl Downloads {
                 .position(|slot| slot.descriptor == *descriptor)
                 .expect("demanded download is retained");
             if matches!(self.slots[index].state, DownloadState::Ready(_)) {
-                let DownloadState::Ready(result) = self.slots.remove(index).state else {
+                let DownloadState::Ready(result) = self.remove(index) else {
                     unreachable!()
                 };
                 Poll::Ready(result.map_err(resource_error))

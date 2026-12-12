@@ -25,6 +25,7 @@ struct Observed {
     changed: tokio::sync::Notify,
     finished_changed: tokio::sync::Notify,
     first_after_successor: AtomicBool,
+    hold_first: AtomicBool,
 }
 struct Active(Arc<Observed>);
 impl Drop for Active {
@@ -69,6 +70,15 @@ impl Source for Probe {
             self.observed.peak.fetch_max(active, Ordering::SeqCst);
             self.observed.started.lock().unwrap().push(name.clone());
             self.observed.changed.notify_one();
+            if self.observed.hold_first.load(Ordering::SeqCst) {
+                if name == "/seg0.ts" {
+                    std::future::pending::<()>().await;
+                }
+                if self.fail.as_ref() == Some(&name) {
+                    return Err(Error::invalid("injected read failure"));
+                }
+                return Ok(vec![0; CAP as usize]);
+            }
             if self.stall {
                 std::future::pending::<()>().await;
             }
@@ -83,10 +93,24 @@ impl Source for Probe {
             if self.fail.as_ref() == Some(&name) {
                 return Err(Error::invalid("injected read failure"));
             }
-            if name == "/seg0.ts" && self.observed.first_after_successor.load(Ordering::SeqCst) {
+            let successor = match name.as_str() {
+                "/seg0.ts" => Some("/seg1.ts"),
+                "/seg1.m4s" => Some("/seg2.m4s"),
+                _ => None,
+            };
+            if let Some(successor) = successor
+                && self.observed.first_after_successor.load(Ordering::SeqCst)
+            {
                 loop {
                     let wake = self.observed.finished_changed.notified();
-                    if !self.observed.finished.lock().unwrap().is_empty() {
+                    if self
+                        .observed
+                        .finished
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|s| s == successor)
+                    {
                         break;
                     }
                     wake.await;
@@ -174,6 +198,112 @@ async fn wait_started(observed: &Observed, count: usize) {
     .await
     .unwrap();
 }
+fn media_len(indices: std::ops::Range<usize>) -> u64 {
+    indices
+        .map(|i| {
+            std::fs::metadata(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join(format!("tests/fixtures/multi_input/ts/seg{i}.ts")),
+            )
+            .unwrap()
+            .len()
+        })
+        .sum()
+}
+
+fn assert_released(stats: &EngineDownloadStats) {
+    assert_eq!(stats.in_flight(), 0);
+    assert_eq!(stats.ready(), 0);
+    assert_eq!(stats.buffered_bytes(), 0);
+    assert_eq!(stats.reserved_bytes(), 0);
+}
+
+#[tokio::test]
+async fn speculative_success_and_error_are_visible_before_the_first_commit() {
+    for failed in [false, true] {
+        let (mut probe, snapshot) = fixture();
+        probe.observed.hold_first.store(true, Ordering::SeqCst);
+        if failed {
+            probe.fail = Some("/seg1.ts".into());
+        }
+        let session = session(
+            Arc::new(probe),
+            &snapshot,
+            options(2, 8).with_resources(ResourceOptions::default().with_limits(
+                4 * CAP,
+                8 * CAP,
+                2,
+            )),
+            None,
+        );
+        let handle = session.handle();
+        let mut run = Box::pin(session.into_bytes(8 * 1024 * 1024, OutputFormat::FragmentedMp4));
+        assert!(futures_util::poll!(&mut run).is_pending());
+        let metrics = handle.metrics();
+        assert_eq!(metrics.scope(), "session");
+        assert_eq!(metrics.bytes_written(), 0);
+        assert_eq!(metrics.inputs()[0].downloaded_bytes(), 0);
+        assert_eq!(metrics.inputs()[0].committed_bytes(), 0);
+        let stats = metrics.downloads();
+        assert_eq!(stats.in_flight(), 1);
+        assert_eq!(stats.ready(), 1);
+        assert_eq!(stats.reserved_bytes(), 8 * CAP);
+        let buffered = if failed { 0 } else { CAP };
+        assert_eq!(stats.buffered_bytes(), buffered);
+        assert_eq!(stats.peak_buffered_bytes(), buffered);
+        drop(run);
+        assert_released(handle.metrics().downloads());
+        assert_eq!(handle.metrics().downloads().peak_buffered_bytes(), buffered);
+        assert_eq!(handle.progress()[0].downloaded_bytes(), 0);
+    }
+}
+
+#[tokio::test]
+async fn two_sessions_have_independent_input_bytes_and_windows() {
+    let (probe, snapshot) = fixture();
+    let mut sessions = Vec::new();
+    for concurrency in [1, 2] {
+        let holder = Arc::new(Mutex::new(None::<EngineHandle>));
+        let callback = holder.clone();
+        let options = options(concurrency, 2).with_on_event(Arc::new(move |event| {
+            if let EngineEvent::Committed { input, bytes } = event {
+                let metrics = callback.lock().unwrap().as_ref().unwrap().metrics();
+                assert_eq!(metrics.bytes_written(), bytes);
+                assert_eq!(
+                    input.committed_bytes(),
+                    media_len(0..input.committed() as usize)
+                );
+                assert_eq!(
+                    metrics.inputs()[0].committed_bytes(),
+                    input.committed_bytes()
+                );
+            }
+        }));
+        let session = session(Arc::new(probe.clone()), &snapshot, options, None);
+        let handle = session.handle();
+        *holder.lock().unwrap() = Some(handle.clone());
+        sessions.push(async move {
+            let (out, report) = session
+                .into_bytes(8 * 1024 * 1024, OutputFormat::FragmentedMp4)
+                .await
+                .unwrap();
+            let metrics = handle.metrics();
+            let stats = metrics.downloads();
+            assert_released(stats);
+            assert_eq!(report.media().download_stats(), stats);
+            assert_eq!(stats.peak_buffered_bytes() == 0, concurrency == 1);
+            assert_eq!(
+                report.media().inputs()[0].downloaded_bytes(),
+                media_len(0..6)
+            );
+            assert_eq!(handle.progress()[0].committed_bytes(), media_len(0..6));
+            sample::canonical(out)
+        });
+    }
+    let (a, b) = tokio::join!(sessions.pop().unwrap(), sessions.pop().unwrap());
+    assert_eq!(a, b);
+}
+
 #[tokio::test]
 async fn defaults_download_four_segments_concurrently() {
     let (probe, snapshot) = fixture();
@@ -256,6 +386,7 @@ async fn cancellation_and_dropping_writer_release_all_downloads() {
                     assert!(task.await.unwrap_err().is_cancelled());
                 }
                 assert_eq!(observed.active.load(Ordering::SeqCst), 0);
+                assert_released(handle.metrics().downloads());
                 assert_eq!(observed.started.lock().unwrap().len(), 4);
             }
         })
@@ -295,14 +426,21 @@ async fn blocked_output_does_not_refill_the_download_window() {
                 .await
                 .unwrap();
             let before = observed.started.lock().unwrap().len();
+            let frozen = handle.metrics();
+            assert_eq!(frozen.inputs()[0].downloaded_bytes(), media_len(0..1));
+            assert_eq!(frozen.inputs()[0].committed_bytes(), 0);
+            assert_eq!(frozen.downloads().reserved_bytes(), 2 * CAP);
+            assert_eq!(frozen.downloads(), handle.metrics().downloads());
             tokio::time::sleep(Duration::from_millis(80)).await;
             assert_eq!(observed.started.lock().unwrap().len(), before);
             assert_eq!(before, 3);
+            assert_eq!(frozen.downloads(), handle.metrics().downloads());
             handle.cancel();
             assert_eq!(
                 task.await.unwrap().unwrap_err().kind(),
                 EngineErrorKind::Cancelled
             );
+            assert_released(handle.metrics().downloads());
             assert_eq!(observed.active.load(Ordering::SeqCst), 0);
         })
         .await;
@@ -320,6 +458,8 @@ async fn future_download_error_is_reported_at_its_consumption_position() {
         .unwrap_err();
     assert_eq!(error.slot().unwrap(), snapshot.segments()[4].slot());
     assert!(handle.progress()[0].committed() > 0);
+    assert_eq!(handle.progress()[0].downloaded_bytes(), media_len(0..4));
+    assert_released(handle.metrics().downloads());
     assert_eq!(observed.active.load(Ordering::SeqCst), 0);
 }
 #[tokio::test]
@@ -369,12 +509,17 @@ async fn checkpoint_replays_prefetched_uncommitted_segments() {
         }
         Ok(())
     }));
+    let initial = session(source.clone(), &snapshot, options(4, 4), None);
+    let handle = initial.handle();
     assert!(
-        session(source.clone(), &snapshot, options(4, 4), None)
+        initial
             .write_recoverable_to_file(&path, recovery)
             .await
             .is_err()
     );
+    let input = &handle.progress()[0];
+    assert_eq!(input.committed_bytes(), media_len(0..1));
+    assert_eq!(input.downloaded_bytes(), media_len(0..1));
     assert_eq!(source.observed.active.load(Ordering::SeqCst), 0);
     let checkpoint =
         EngineCheckpoint::from_bytes(&latest.lock().unwrap().take().unwrap().to_bytes()).unwrap();
@@ -384,6 +529,15 @@ async fn checkpoint_replays_prefetched_uncommitted_segments() {
         .await
         .unwrap();
     assert_eq!(report.media().inputs()[0].committed(), 6);
+    // Only segment 0 reached ordered consumption before the interruption.
+    assert_eq!(
+        report.media().inputs()[0].downloaded_bytes(),
+        media_len(1..6)
+    );
+    assert_eq!(
+        report.media().inputs()[0].committed_bytes(),
+        media_len(1..6)
+    );
     assert_eq!(
         sample::canonical(std::fs::read(&path).unwrap()),
         sample::canonical(expected)
@@ -412,8 +566,14 @@ async fn pause_keeps_the_window_bounded_and_resume_finishes() {
                 .unwrap()
                 .unwrap();
             let started = observed.started.lock().unwrap().len();
+            let paused = handle.metrics();
             tokio::time::sleep(Duration::from_millis(80)).await;
             assert_eq!(observed.started.lock().unwrap().len(), started);
+            assert_eq!(paused.downloads(), handle.metrics().downloads());
+            assert_eq!(
+                paused.inputs()[0].downloaded_bytes(),
+                handle.progress()[0].downloaded_bytes()
+            );
             handle.resume().unwrap();
             assert!(
                 !tokio::time::timeout(Duration::from_secs(5), task)
@@ -423,6 +583,7 @@ async fn pause_keeps_the_window_bounded_and_resume_finishes() {
                     .is_empty()
             );
             assert_eq!(handle.progress()[0].committed(), 6);
+            assert_released(handle.metrics().downloads());
             assert_eq!(observed.active.load(Ordering::SeqCst), 0);
         })
         .await;
@@ -516,7 +677,18 @@ async fn ranges_on_one_url_have_distinct_buffers_and_exact_reservations() {
         .with_download_concurrency(4)
         .with_limits(EngineLimits::default().with_download_buffer_bytes(window))
         .with_resources(ResourceOptions::default().with_limits(resource_cap, resource_cap * 2, 2));
-    let bytes = output(session(Arc::new(probe), &snapshot, options, None)).await;
+    let session = session(Arc::new(probe), &snapshot, options, None);
+    let handle = session.handle();
+    let bytes = output(session).await;
+    assert_eq!(
+        handle.progress()[0].downloaded_bytes(),
+        sizes.iter().sum::<u64>()
+    );
+    assert_eq!(
+        handle.progress()[0].committed_bytes(),
+        sizes.iter().sum::<u64>()
+    );
+    assert!(handle.metrics().downloads().peak_buffered_bytes() <= window);
     assert!(observed.peak.load(Ordering::SeqCst) > 1);
     assert!(observed.peak.load(Ordering::SeqCst) <= 4);
     assert_eq!(observed.started.lock().unwrap().len(), 6);
@@ -578,7 +750,11 @@ async fn reqwest_engine_downloads_overlap_without_source_prefetch() {
     .unwrap();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let source = Arc::new(ReqwestSource::with_client(client));
-    let result = output(session(source, &snapshot, options(3, 3), None)).await;
+    let session = session(source, &snapshot, options(3, 3), None);
+    let handle = session.handle();
+    let result = output(session).await;
+    assert_eq!(handle.progress()[0].downloaded_bytes(), media_len(0..6));
+    assert_eq!(handle.progress()[0].committed_bytes(), media_len(0..6));
     server.abort();
     let _ = server.await;
     assert!(!result.is_empty());
@@ -721,5 +897,111 @@ async fn live_snapshot_updates_refill_only_admitted_segments() {
     assert_eq!(observed.started.lock().unwrap().len(), 6);
     assert_eq!(observed.peak.load(Ordering::SeqCst), 3);
     assert_eq!(handle.progress()[0].committed(), 6);
+    assert_eq!(handle.progress()[0].committed_bytes(), media_len(0..6));
     assert_eq!(sample::canonical(actual), sample::canonical(expected));
+}
+
+#[tokio::test]
+async fn audio_demand_evicts_ready_video_without_counting_it_twice() {
+    let video = sample::cases()
+        .into_iter()
+        .find(|case| case.name == "fmp4_avc_clear")
+        .unwrap();
+    let mut text = video.playlist.to_owned();
+    let mut memory = MemorySource::new();
+    let mut expected = 0;
+    for (name, data) in video.files {
+        memory = memory.segment(format!("https://probe.test/{name}"), *data);
+        if name.ends_with(".m4s") {
+            text = text.replace(name, &format!("#EXT-X-BYTERANGE:{}@0\n{name}", data.len()));
+            expected += data.len() as u64;
+        }
+    }
+    let observed = Arc::new(Observed::default());
+    observed.first_after_successor.store(true, Ordering::SeqCst);
+    let video = Probe {
+        memory,
+        observed: observed.clone(),
+        stall: false,
+        fail: None,
+    };
+    let id = InputId::new("video").unwrap();
+    let snapshot = parse_playlist_snapshot(
+        &TextResource {
+            location: SourceLocation::Url("https://probe.test/index".parse().unwrap()),
+            content: text,
+        },
+        PlaylistContext::new(id.clone(), 0),
+    )
+    .unwrap();
+    let (audio, audio_snapshot) = sample::input("fmp4_aac_clear", "audio");
+    let inputs = EngineInputs::new(
+        EngineInput::new(id.clone(), Arc::new(video)),
+        EmbeddedAudio::Exclude,
+    )
+    .with_audio(audio, TrackMetadata::new("en", "English"));
+    // Both ranged video segments fit. One un-ranged audio request needs the entire budget.
+    let session = EngineSession::new(
+        inputs,
+        sample::keys(Arc::new(sample::Provider)),
+        options(2, 1).with_waiter(Arc::new(Wait), Duration::from_secs(5)),
+    )
+    .unwrap();
+    let handle = session.handle();
+    handle.accept_snapshot(&id, &snapshot).unwrap();
+    handle
+        .accept_snapshot(&InputId::new("audio").unwrap(), &audio_snapshot)
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), output(session))
+        .await
+        .unwrap();
+    let finished = observed.finished.lock().unwrap();
+    assert_eq!(finished.iter().filter(|s| *s == "/seg2.m4s").count(), 2);
+    let progress = handle.progress();
+    let audio = sample::cases()
+        .into_iter()
+        .find(|case| case.name == "fmp4_aac_clear")
+        .unwrap();
+    let audio_bytes = audio
+        .files
+        .iter()
+        .filter(|(name, _)| name.ends_with(".m4s"))
+        .map(|(_, data)| data.len() as u64)
+        .sum::<u64>();
+    for (lane, size) in progress.iter().zip([expected, audio_bytes]) {
+        assert_eq!(lane.downloaded_bytes(), size);
+        assert_eq!(lane.committed_bytes(), size);
+    }
+    assert_released(handle.metrics().downloads());
+}
+
+#[tokio::test]
+async fn short_range_does_not_reach_ordered_consumption() {
+    let snapshot = parse_playlist_snapshot(
+        &TextResource {
+            location: SourceLocation::Url("https://probe.test/input.m3u8".parse().unwrap()),
+            content: format!("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:1,\n#EXT-X-BYTERANGE:{}@0\nseg1.ts\n#EXT-X-ENDLIST\n", CAP + 1),
+        },
+        PlaylistContext::new(InputId::new("primary").unwrap(), 0),
+    ).unwrap();
+    for concurrency in [1, 2] {
+        let (probe, _) = fixture();
+        // The probe returns 1 MiB even though the request asks for one more byte.
+        probe.observed.hold_first.store(true, Ordering::SeqCst);
+        let options = options(concurrency, 4)
+            .with_resources(ResourceOptions::default().with_limits(2 * CAP, 4 * CAP, 2));
+        let session = session(Arc::new(probe), &snapshot, options, None);
+        let handle = session.handle();
+        let error = session.write_to(&mut tokio::io::sink()).await.unwrap_err();
+        assert_eq!(
+            error.resource_error().unwrap().kind(),
+            crypto::resource::ResourceErrorKind::InvalidRange
+        );
+        assert_eq!(
+            handle.metrics().downloads(),
+            &EngineDownloadStats::default()
+        );
+        let input = &handle.progress()[0];
+        assert_eq!((input.downloaded_bytes(), input.committed_bytes()), (0, 0));
+    }
 }

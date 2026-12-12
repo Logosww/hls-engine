@@ -100,6 +100,9 @@ impl Recorder {
             .map_err(js)?;
         Ok(())
     }
+    pub fn metrics(&self) -> std::result::Result<String, JsValue> {
+        serde_json::to_string(&self.handle.metrics()).map_err(js)
+    }
     pub fn stop(&self) {
         self.handle.stop();
     }

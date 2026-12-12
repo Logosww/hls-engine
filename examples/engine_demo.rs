@@ -42,13 +42,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             EmbeddedAudio::Keep,
         ),
         keys,
-        EngineOptions::default(),
+        EngineOptions::default().with_on_event(Arc::new(|event| {
+            if let EngineEvent::Committed { input, bytes } = event {
+                println!(
+                    "{} committed {} input bytes, output so far {bytes}",
+                    input.input_id().as_str(),
+                    input.committed_bytes()
+                );
+            }
+        })),
     )?;
-    session.handle().accept_snapshot(&input, &snapshot)?;
-    session.handle().end_input(&input)?;
+    let handle = session.handle();
+    handle.accept_snapshot(&input, &snapshot)?;
+    handle.end_input(&input)?;
+    let before = handle.metrics();
+    assert_eq!(before.inputs()[0].downloaded_bytes(), 0);
+    #[cfg(feature = "serde")]
+    println!("{}", serde_json::to_string(&before)?);
     let (bytes, report) = session
         .into_bytes(8 * 1024 * 1024, OutputFormat::FragmentedMp4)
         .await?;
-    println!("{} bytes, {} tracks", bytes.len(), report.tracks().len());
+    let after = handle.metrics();
+    let media = report.media();
+    assert_eq!(
+        after.inputs()[0].committed_bytes(),
+        media.inputs()[0].committed_bytes()
+    );
+    assert_eq!(after.downloads(), media.download_stats());
+    assert_eq!(after.bytes_written(), media.bytes_written());
+    assert_eq!(media.bytes_written(), bytes.len() as u64);
+    println!(
+        "{} bytes, {} tracks, {} peak buffered bytes",
+        bytes.len(),
+        report.tracks().len(),
+        media.download_stats().peak_buffered_bytes()
+    );
+    #[cfg(feature = "serde")]
+    println!("{}", serde_json::to_string(&after)?);
     Ok(())
 }

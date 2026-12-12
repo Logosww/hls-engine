@@ -81,6 +81,8 @@ impl SessionCore {
                 queued: 0,
                 metadata: 0,
                 peaks: EnginePeaks::default(),
+                downloads: EngineDownloadStats::default(),
+                bytes_written: 0,
                 completed: VecDeque::new(),
                 published: false,
             }),

@@ -18,6 +18,7 @@ impl LaneState {
     pub fn new(id: InputId) -> Self {
         Self {
             progress: EngineInputProgress {
+                bytes: SessionBytes::default(),
                 input: id.clone(),
                 discovered: 0,
                 accepted: 0,
@@ -50,6 +51,8 @@ pub(super) struct State {
     pub queued: usize,
     pub metadata: usize,
     pub peaks: EnginePeaks,
+    pub downloads: EngineDownloadStats,
+    pub bytes_written: u64,
     pub completed: VecDeque<EngineOutputReport>,
     // Publication wins cancellation, but a fallible checkpoint callback still
     // determines the terminal result. Do not expose Completed before it returns.
@@ -104,15 +107,16 @@ impl ControlHandle {
     pub fn state(&self) -> EngineState {
         self.shared.inner.lock().unwrap().state
     }
+    pub fn metrics(&self) -> EngineMetrics {
+        let state = self.shared.inner.lock().unwrap();
+        EngineMetrics {
+            inputs: state.lanes.iter().map(|l| l.progress.clone()).collect(),
+            downloads: state.downloads,
+            bytes_written: state.bytes_written,
+        }
+    }
     pub fn progress(&self) -> Vec<EngineInputProgress> {
-        self.shared
-            .inner
-            .lock()
-            .unwrap()
-            .lanes
-            .iter()
-            .map(|l| l.progress.clone())
-            .collect()
+        self.metrics().inputs
     }
     pub fn accept_snapshot(
         &self,

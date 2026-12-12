@@ -708,7 +708,7 @@ impl SessionCore {
             return Err(conflict());
         }
         self.state(EngineState::Preparing)?;
-        let mut engine = Engine::restore(self, &checkpoint.state).await?;
+        let (mut engine, _) = Engine::restore(self, &checkpoint.state).await?;
         if engine.output != checkpoint.output || engine.part_bytes != checkpoint.bytes {
             return Err(corruption());
         }
@@ -759,7 +759,7 @@ impl SessionCore {
             .checked_sub(engine.part_bytes)
             .and_then(|n| n.checked_add(size))
             .ok_or_else(corruption)?;
-        self.record_output(&report);
+        self.record_output(&report, engine.bytes);
         engine.outputs.push_back(report.clone());
         engine.retain_history(self);
         self.emit(EngineEvent::Output(report))?;

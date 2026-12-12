@@ -3,6 +3,12 @@ use std::sync::{Arc, Mutex};
 #[allow(dead_code)]
 #[path = "support/sample_crypto.rs"]
 mod sample;
+fn assert_media(report: &EngineReport, expected: u64) {
+    let input = &report.media().inputs()[0];
+    assert_eq!(input.downloaded_bytes(), expected);
+    assert_eq!(input.committed_bytes(), expected);
+}
+
 fn id() -> InputId {
     InputId::new("primary").unwrap()
 }
@@ -379,6 +385,47 @@ async fn independent_dual_eof_preserves_audio_tail() {
     assert_eq!(r.media().outputs()[0].media().tracks.len(), 2);
 }
 #[tokio::test]
+async fn range_scan_commits_complete_resources_before_the_first_write() {
+    let case = sample::cases()
+        .into_iter()
+        .find(|c| c.name == "fmp4_avc_clear")
+        .unwrap();
+    let range = PresentationRange::new(
+        MediaTime::new(3200, 1000).unwrap(),
+        MediaTime::new(3800, 1000).unwrap(),
+    )
+    .unwrap();
+    let scanned = Arc::new(Mutex::new(Vec::new()));
+    let capture = scanned.clone();
+    let options = EngineOptions::default()
+        .with_range(range)
+        .with_on_event(Arc::new(move |event| {
+            if let EngineEvent::Committed { input, bytes: 0 } = event {
+                capture.lock().unwrap().push(input.committed_bytes());
+            }
+        }));
+    let s = session(source(&case), options);
+    let h = s.handle();
+    h.accept_snapshot(&id(), &snapshot(case.playlist, 1))
+        .unwrap();
+    let (_, report) = s
+        .into_bytes(4 * 1024 * 1024, OutputFormat::FragmentedMp4)
+        .await
+        .unwrap();
+    let first = include_bytes!("fixtures/sample_crypto/fmp4_avc_clear/seg1.m4s").len() as u64;
+    assert_eq!(*scanned.lock().unwrap(), vec![first]);
+    let input = &report.media().inputs()[0];
+    assert!(
+        input.committed_bytes()
+            >= first
+                + include_bytes!("fixtures/sample_crypto/fmp4_avc_clear/seg2.m4s").len() as u64
+    );
+    assert!(input.downloaded_bytes() >= input.committed_bytes());
+    assert_eq!(report.media().download_stats(), h.metrics().downloads());
+    assert_eq!(h.metrics().downloads().reserved_bytes(), 0);
+}
+
+#[tokio::test]
 async fn range_seek_and_duration_drain_are_distinct() {
     let case = sample::cases()
         .into_iter()
@@ -456,6 +503,10 @@ async fn failed_fragment_flush_never_commits() {
         EngineErrorKind::Output
     );
     assert_eq!(h.progress()[0].committed(), 0);
+    assert!(h.progress()[0].downloaded_bytes() > 0);
+    assert_eq!(h.progress()[0].committed_bytes(), 0);
+    assert_eq!(h.metrics().downloads().reserved_bytes(), 0);
+    assert!(h.metrics().downloads().peak_buffered_bytes() > 0);
     assert_eq!(h.state(), EngineState::Failed);
 }
 #[tokio::test]
@@ -475,6 +526,9 @@ async fn empty_window_then_append_and_explicit_restart() {
         .unwrap();
     assert!(futures_util::poll!(&mut run).is_pending());
     assert_eq!(h.progress()[0].committed(), 1);
+    let first = h.progress()[0].clone();
+    assert!(first.map_bytes() > 0);
+    assert!(first.committed_bytes() > 0);
     h.restart(&id(), 2).unwrap();
     let new = parse_playlist_snapshot(
         &TextResource {
@@ -488,6 +542,11 @@ async fn empty_window_then_append_and_explicit_restart() {
     let report = run.await.unwrap();
     assert_eq!(report.media().inputs()[0].committed(), 2);
     assert_eq!(report.media().mappings().len(), 2);
+    assert_media(&report, first.committed_bytes() * 2);
+    assert_eq!(
+        report.media().inputs()[0].map_bytes(),
+        first.map_bytes() * 2
+    );
 }
 struct Parts(Arc<Mutex<Vec<Vec<u8>>>>);
 struct PartWriter {
@@ -557,7 +616,24 @@ async fn configuration_change_acquires_a_distinct_decodable_output() {
         .accept_snapshot(&id(), &snapshot(text, 1))
         .unwrap();
     let parts = Arc::new(Mutex::new(Vec::new()));
+    let handle = s.handle();
     let report = s.write_to_outputs(&mut Parts(parts.clone())).await.unwrap();
+    assert_media(&report, (avc.len() + hevc.len()) as u64);
+    assert_eq!(
+        report.media().inputs()[0].map_bytes(),
+        (include_bytes!("fixtures/sample_crypto/fmp4_avc_clear/init.mp4").len()
+            + include_bytes!("fixtures/sample_crypto/fmp4_hevc_clear/init.mp4").len())
+            as u64
+    );
+    assert_eq!(
+        handle.metrics().bytes_written(),
+        parts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|v| v.len() as u64)
+            .sum::<u64>()
+    );
     assert_eq!(parts.lock().unwrap().len(), 2);
     assert_eq!(report.media().outputs().len(), 2);
     assert_eq!(
@@ -647,6 +723,14 @@ async fn long_epoch_history_is_bounded() {
         .unwrap();
         let r = s.write_to(&mut tokio::io::sink()).await.unwrap();
         assert_eq!(r.media().inputs()[0].committed(), count);
+        assert_media(
+            &r,
+            count * include_bytes!("fixtures/sample_crypto/fmp4_aac_clear/seg1.m4s").len() as u64,
+        );
+        assert_eq!(
+            r.media().inputs()[0].map_bytes(),
+            count * include_bytes!("fixtures/sample_crypto/fmp4_aac_clear/init.mp4").len() as u64
+        );
         assert_eq!(r.media().mappings().len(), 4);
         assert!(r.media().history_truncated());
         assert_eq!(r.media().peaks().queued_descriptors(), 1);
@@ -714,6 +798,23 @@ async fn aes128_rotations_and_clear_transitions_cover_ts_and_fmp4() {
                 .unwrap();
             h.stop();
             let (bytes, r) = s.into_bytes(8 * 1024 * 1024, format).await.unwrap();
+            let raw = std::fs::metadata(folder.join("seg0.cbc")).unwrap().len()
+                + std::fs::metadata(folder.join("seg1.cbc")).unwrap().len()
+                + std::fs::metadata(
+                    folder
+                        .join("../../media")
+                        .join(name)
+                        .join(format!("seg2.{extension}")),
+                )
+                .unwrap()
+                .len();
+            assert_media(&r, raw);
+            assert_eq!(
+                r.media().inputs()[0].map_bytes(),
+                std::fs::metadata(folder.join("init.cbc")).map_or(0, |m| m.len())
+            );
+            assert_eq!(h.metrics().bytes_written(), bytes.len() as u64);
+            assert_eq!(h.metrics().bytes_written(), r.media().bytes_written());
             assert_eq!(r.media().inputs()[0].committed(), 3);
             if let Ok(dir) = std::env::var("HLS_CONTINUOUS_OUTPUT") {
                 std::fs::create_dir_all(&dir).unwrap();
@@ -777,6 +878,12 @@ async fn explicit_gaps_preserve_collapse_or_split_and_default_fails() {
         let parts = Arc::new(Mutex::new(Vec::new()));
         let r = s.write_to_outputs(&mut Parts(parts.clone())).await.unwrap();
         assert_eq!(r.media().gap_count(), 1);
+        assert_media(
+            &r,
+            (include_bytes!("fixtures/media/fmp4_avc_video_only/seg0.m4s").len()
+                + include_bytes!("fixtures/media/fmp4_avc_video_only/seg2.m4s").len())
+                as u64,
+        );
         assert_eq!(r.media().inputs()[0].committed(), 3);
         assert_eq!(
             r.media().duration().ticks() * 1000 / i128::from(r.media().duration().timescale()),

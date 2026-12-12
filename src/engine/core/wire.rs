@@ -8,10 +8,25 @@ macro_rules! fields {
         map.end()
     }};
 }
+impl Serialize for EngineMetrics {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        fields!(self,s,"EngineMetrics","scope"=>self.scope(),"inputs"=>self.inputs,
+            "downloads"=>self.downloads,"bytes_written"=>self.bytes_written.to_string())
+    }
+}
+impl Serialize for EngineDownloadStats {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        fields!(self,s,"EngineDownloadStats","in_flight"=>self.in_flight,"ready"=>self.ready,
+            "reserved_bytes"=>self.reserved_bytes.to_string(),"buffered_bytes"=>self.buffered_bytes.to_string(),
+            "peak_buffered_bytes"=>self.peak_buffered_bytes.to_string())
+    }
+}
 impl Serialize for EngineInputProgress {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         fields!(self,s,"EngineInputProgress","input_id"=>self.input,"total"=>Option::<String>::None,
             "discovered"=>self.discovered.to_string(),"accepted"=>self.accepted.to_string(),"downloaded"=>self.downloaded.to_string(),
+            "downloaded_bytes"=>self.downloaded_bytes().to_string(),"committed_bytes"=>self.committed_bytes().to_string(),
+            "map_bytes"=>self.map_bytes().to_string(),
             "decrypted"=>self.decrypted.to_string(),"committed"=>self.committed.to_string(),"committed_slot"=>self.watermark)
     }
 }
@@ -55,7 +70,7 @@ impl Serialize for EngineMediaReport {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         let mut map = s.serialize_struct(
             "EngineMediaReport",
-            12 + usize::from(self.aac_repairs.is_some()),
+            13 + usize::from(self.aac_repairs.is_some()),
         )?;
         map.serialize_field("schema_version", &1u32)?;
         map.serialize_field("end_reason", &format!("{:?}", self.reason))?;
@@ -68,6 +83,7 @@ impl Serialize for EngineMediaReport {
         map.serialize_field("outputs", &self.outputs)?;
         map.serialize_field("mappings", &self.mappings)?;
         map.serialize_field("history_truncated", &self.truncated)?;
+        map.serialize_field("downloads", &self.downloads)?;
         map.serialize_field("peaks", &self.peaks)?;
         if let Some(repairs) = &self.aac_repairs {
             map.serialize_field("aac_repairs", repairs)?;
@@ -94,5 +110,50 @@ impl Serialize for SubtitleCueReport {
 impl Serialize for EngineReport {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         fields!(self,s,"EngineReport","schema_version"=>1u32,"configuration_id"=>self.configuration_id(),"media"=>self.media(),"tracks"=>self.tracks(),"track_history_truncated"=>self.track_history_truncated(),"subtitle_reports"=>self.subtitle_reports(),"subtitle_history_truncated"=>self.subtitle_history_truncated())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_bytes_are_lossless_and_excluded_from_checkpoints() {
+        use crate::state_codec::{Reader, StateCodec};
+        let mut input = LaneState::new(InputId::new("primary").unwrap()).progress;
+        let mut original = vec![];
+        input.put(&mut original);
+        let wide = (1u64 << 53) + 1;
+        input.bytes = SessionBytes {
+            downloaded: u64::MAX,
+            committed: wide,
+            map: wide,
+        };
+        let mut encoded = vec![];
+        input.put(&mut encoded);
+        assert_eq!(original, encoded);
+        let restored = EngineInputProgress::get(&mut Reader(&encoded)).unwrap();
+        assert_eq!(
+            (
+                restored.downloaded_bytes(),
+                restored.committed_bytes(),
+                restored.map_bytes()
+            ),
+            (0, 0, 0)
+        );
+        let metrics = EngineMetrics {
+            inputs: vec![input],
+            downloads: EngineDownloadStats {
+                peak_buffered_bytes: wide,
+                ..Default::default()
+            },
+            bytes_written: wide,
+        };
+        let value = serde_json::to_value(metrics).unwrap();
+        assert_eq!(value["inputs"][0]["downloaded_bytes"], u64::MAX.to_string());
+        assert_eq!(value["inputs"][0]["committed_bytes"], wide.to_string());
+        assert_eq!(value["inputs"][0]["map_bytes"], wide.to_string());
+        assert_eq!(value["downloads"]["peak_buffered_bytes"], wide.to_string());
+        assert_eq!(value["bytes_written"], wide.to_string());
     }
 }

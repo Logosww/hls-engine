@@ -1,7 +1,14 @@
 use super::*;
 use crate::playlist::reconcile::metadata_bytes;
 
+enum LoadMode<'a> {
+    Consume(&'a mut Downloads),
+    // Stage counters privately until replay and output-prefix validation both succeed.
+    Replay(&'a mut SessionBytes),
+}
+
 pub(super) struct Batch {
+    pub raw_len: u64,
     pub descriptor: SegmentDescriptor,
     pub data: DemuxOutput,
     pub shift: MediaTime,
@@ -66,7 +73,7 @@ struct TrackKey {
     kind: OutputTrackKind,
 }
 pub(super) struct Engine {
-    downloads: Downloads,
+    pub(super) downloads: Downloads,
     lanes: Vec<Lane>,
     pub tracks: Vec<FragmentedTrack>,
     track_keys: Vec<TrackKey>,
@@ -137,26 +144,38 @@ impl SessionCore {
         input: usize,
         map: &mut Option<EncodedResource>,
         descriptor: &SegmentDescriptor,
-        downloads: Option<&mut Downloads>,
-    ) -> EngineResult<DemuxOutput> {
+        mut mode: LoadMode<'_>,
+    ) -> EngineResult<(DemuxOutput, u64)> {
         let result = self
             .wait(async {
                 let source = self.sources[input].0.clone();
                 if descriptor.map().is_some() {
                     let request = ResourceRequest::from_descriptor(descriptor.clone(), true)
                         .map_err(resource_error)?;
-                    self.resources
+                    let loaded = self
+                        .resources
                         .read_encoded_map(source.clone(), request, map)
                         .await
                         .map_err(resource_error)?;
+                    if loaded != 0 {
+                        match &mut mode {
+                            LoadMode::Consume(_) => {
+                                let bytes = &mut self.shared.inner.lock().unwrap().lanes[input]
+                                    .progress
+                                    .bytes;
+                                bytes.map = bytes.map.saturating_add(loaded);
+                            }
+                            LoadMode::Replay(bytes) => bytes.map = bytes.map.saturating_add(loaded),
+                        }
+                    }
                 } else {
                     *map = None;
                 }
                 let request = ResourceRequest::from_descriptor(descriptor.clone(), false)
                     .map_err(resource_error)?
                     .with_packed(self.multi.is_some());
-                let downloaded = match downloads {
-                    Some(downloads) if self.options.download_concurrency > 1 => {
+                let downloaded = match &mut mode {
+                    LoadMode::Consume(downloads) if self.options.download_concurrency > 1 => {
                         Some(downloads.read(self, input, descriptor).await?)
                     }
                     _ => None,
@@ -166,9 +185,18 @@ impl SessionCore {
                     .read_encoded_downloaded(source, request.clone(), downloaded)
                     .await
                     .map_err(resource_error)?;
-                self.shared.inner.lock().unwrap().lanes[input]
-                    .progress
-                    .downloaded += 1;
+                let raw_len = bytes.raw_len();
+                match &mut mode {
+                    LoadMode::Consume(_) => {
+                        let progress = &mut self.shared.inner.lock().unwrap().lanes[input].progress;
+                        progress.downloaded += 1;
+                        progress.bytes.downloaded =
+                            progress.bytes.downloaded.saturating_add(raw_len);
+                    }
+                    LoadMode::Replay(staged) => {
+                        staged.downloaded = staged.downloaded.saturating_add(raw_len)
+                    }
+                }
                 let mut data = crate::crypto::sample::demux_selected(
                     &self.resources,
                     &request,
@@ -203,9 +231,11 @@ impl SessionCore {
                     data.resource_digest = Some(crate::resume::digest(bytes.bytes()));
                     data.map_digest = map.as_ref().map(|m| crate::resume::digest(m.bytes()));
                 }
-                self.shared.inner.lock().unwrap().lanes[input]
-                    .progress
-                    .decrypted += 1;
+                if matches!(mode, LoadMode::Consume(_)) {
+                    self.shared.inner.lock().unwrap().lanes[input]
+                        .progress
+                        .decrypted += 1;
+                }
                 data.packets.sort_by_key(|p| match p.kind {
                     StreamKind::Avc => 0,
                     StreamKind::Hevc => 1,
@@ -221,7 +251,7 @@ impl SessionCore {
                         },
                     );
                 }
-                Ok(data)
+                Ok((data, raw_len))
             })
             .await;
         result.map_err(|mut e| {
@@ -233,6 +263,7 @@ impl SessionCore {
         &self,
         input: usize,
         descriptor: &SegmentDescriptor,
+        raw_len: u64,
         bytes: u64,
     ) -> EngineResult<()> {
         self.check()?;
@@ -241,6 +272,9 @@ impl SessionCore {
             let lane = &mut state.lanes[input];
             lane.outstanding -= 1;
             lane.progress.committed += 1;
+            let totals = &mut lane.progress.bytes;
+            totals.committed = totals.committed.saturating_add(raw_len);
+            debug_assert!(totals.committed <= totals.downloaded);
             lane.progress.watermark = Some(descriptor.slot().clone());
             lane.progress.clone()
         };
@@ -264,7 +298,7 @@ impl Engine {
     }
     pub async fn prepare(session: &SessionCore) -> EngineResult<Self> {
         let mut engine = Self {
-            downloads: Downloads::default(),
+            downloads: Downloads::new(session),
             lanes: (0..session.sources.len()).map(|_| Lane::new()).collect(),
             tracks: vec![],
             track_keys: vec![],
@@ -298,30 +332,30 @@ impl Engine {
                 if descriptor.gap() {
                     return Err(at(EngineErrorKind::MissingRandomAccess, &descriptor));
                 }
-                let mut data = session
+                let (mut data, raw_len) = session
                     .load(
                         input,
                         &mut engine.lanes[input].map,
                         &descriptor,
-                        Some(&mut engine.downloads),
+                        LoadMode::Consume(&mut engine.downloads),
                     )
                     .await?;
                 merge_probe_config(&mut engine.lanes[input].config, &mut data)
                     .map_err(media_error)?;
                 if build_fragmented_tracks(&data).is_ok() && !data.packets.is_empty() {
-                    found = Some((descriptor, data));
+                    found = Some((descriptor, data, raw_len));
                     break;
                 }
                 if !data.packets.is_empty() {
                     return Err(at(EngineErrorKind::Media, &descriptor));
                 }
-                session.commit(input, &descriptor, 0)?;
+                session.commit(input, &descriptor, raw_len, 0)?;
             }
             raw.push(found.ok_or_else(|| fail(EngineErrorKind::EmptyInput))?);
-            let count = raw.iter().map(|(_, d)| d.packets.len()).sum::<usize>();
+            let count = raw.iter().map(|(_, d, _)| d.packets.len()).sum::<usize>();
             let bytes = raw
                 .iter()
-                .flat_map(|(_, d)| &d.packets)
+                .flat_map(|(_, d, _)| &d.packets)
                 .map(|p| p.data.len())
                 .sum::<usize>();
             let maps = if session.multi.is_some() {
@@ -343,8 +377,8 @@ impl Engine {
         // Match TS modulo clocks against authoritative fMP4 time when available.
         let anchor = raw
             .iter()
-            .filter(|(_, d)| d.packed_anchor.is_none())
-            .flat_map(|(_, d)| &d.packets)
+            .filter(|(_, d, _)| d.packed_anchor.is_none())
+            .flat_map(|(_, d, _)| &d.packets)
             .find_map(|p| {
                 p.timing.map(|t| MediaTime {
                     ticks: t.dts,
@@ -353,7 +387,7 @@ impl Engine {
             })
             .unwrap_or_else(|| packet_time(&raw[0].1.packets[0], 0));
         let anchor90 = scale(anchor, 90_000)?;
-        for (_, data) in &mut raw {
+        for (_, data, _) in &mut raw {
             unwrap_packed(data, anchor90)?;
             let mut clocks = [None, None];
             for p in &mut data.packets {
@@ -373,7 +407,7 @@ impl Engine {
             }
         }
         let mut common = None;
-        for (_, data) in &raw {
+        for (_, data, _) in &raw {
             for audio in [false, true] {
                 if let Some(p) = data
                     .packets
@@ -390,8 +424,8 @@ impl Engine {
             }
         }
         engine.common = common.ok_or_else(|| fail(EngineErrorKind::EmptyInput))?;
-        for (input, (descriptor, data)) in raw.into_iter().enumerate() {
-            engine.push(session, input, descriptor, data)?;
+        for (input, (descriptor, data, raw_len)) in raw.into_iter().enumerate() {
+            engine.push(session, input, descriptor, data, raw_len)?;
         }
         engine.refresh_tracks(session)?;
         engine.budget(session)?;
@@ -531,6 +565,7 @@ impl Engine {
         input: usize,
         descriptor: SegmentDescriptor,
         mut data: DemuxOutput,
+        raw_len: u64,
     ) -> EngineResult<()> {
         let lane = &mut self.lanes[input];
         let epoch = (descriptor.slot().generation(), descriptor.slot().epoch());
@@ -741,6 +776,7 @@ impl Engine {
             })?;
         }
         lane.pending.push_back(Batch {
+            raw_len,
             descriptor,
             data,
             shift: lane.shift,
@@ -879,6 +915,7 @@ impl Engine {
                 }
                 lane.split_pending = session.options.missing == MissingSegmentPolicy::Split;
                 lane.pending.push_back(Batch {
+                    raw_len: 0,
                     descriptor,
                     data: DemuxOutput::default(),
                     shift: lane.end,
@@ -893,15 +930,15 @@ impl Engine {
             {
                 self.tail(session, input)?;
             }
-            let data = session
+            let (data, raw_len) = session
                 .load(
                     input,
                     &mut self.lanes[input].map,
                     &descriptor,
-                    Some(&mut self.downloads),
+                    LoadMode::Consume(&mut self.downloads),
                 )
                 .await?;
-            self.push(session, input, descriptor, data)?;
+            self.push(session, input, descriptor, data, raw_len)?;
         }
     }
     pub async fn next(&mut self, session: &SessionCore) -> EngineResult<Option<(usize, Batch)>> {
@@ -1190,6 +1227,7 @@ impl Engine {
             mappings: self.mappings.iter().cloned().collect(),
             truncated: self.truncated,
             peaks: state.peaks.clone(),
+            downloads: state.downloads,
         })
     }
     pub fn retain_history(&mut self, session: &SessionCore) {
@@ -1232,7 +1270,7 @@ impl Engine {
             if let Some((batch_index, dts, start)) = candidate {
                 for _ in 0..batch_index {
                     let old = self.lanes[0].pending.pop_front().unwrap();
-                    session.commit(0, &old.descriptor, 0)?;
+                    session.commit(0, &old.descriptor, old.raw_len, 0)?;
                 }
                 let batch = self.lanes[0].pending.front_mut().unwrap();
                 let shift = batch.shift;
@@ -1257,15 +1295,15 @@ impl Engine {
             if descriptor.gap() {
                 return Err(at(EngineErrorKind::MissingSegment, &descriptor));
             }
-            let data = session
+            let (data, raw_len) = session
                 .load(
                     0,
                     &mut self.lanes[0].map,
                     &descriptor,
-                    Some(&mut self.downloads),
+                    LoadMode::Consume(&mut self.downloads),
                 )
                 .await?;
-            self.push(session, 0, descriptor, data)?;
+            self.push(session, 0, descriptor, data, raw_len)?;
         }
         for input in 1..self.lanes.len() {
             let start = self.selected_start.unwrap();
@@ -1282,7 +1320,7 @@ impl Engine {
                     break;
                 }
                 let old = self.lanes[input].pending.pop_front().unwrap();
-                session.commit(input, &old.descriptor, 0)?;
+                session.commit(input, &old.descriptor, old.raw_len, 0)?;
             }
         }
         self.refresh_tracks(session)
@@ -1570,7 +1608,10 @@ impl Engine {
         Ok(out)
     }
 
-    pub(super) async fn restore(session: &SessionCore, bytes: &[u8]) -> EngineResult<Self> {
+    pub(super) async fn restore(
+        session: &SessionCore,
+        bytes: &[u8],
+    ) -> EngineResult<(Self, Vec<SessionBytes>)> {
         let bad = || fail(EngineErrorKind::ResumeCorruption);
         if bytes.len() > session.options.limits.metadata {
             return Err(fail(EngineErrorKind::BudgetExceeded));
@@ -1586,7 +1627,7 @@ impl Engine {
         }
         let mut engine = (|| -> DecodeResult<Self> {
             Ok(Self {
-                downloads: Downloads::default(),
+                downloads: Downloads::new(session),
                 tracks: StateCodec::get(&mut r)?,
                 track_keys: StateCodec::get(&mut r)?,
                 offsets: StateCodec::get(&mut r)?,
@@ -1659,6 +1700,7 @@ impl Engine {
             }
             Err(fail(EngineErrorKind::ReplayRequired))
         };
+        let mut staged = vec![SessionBytes::default(); count];
         let mut pending_slots = vec![vec![]; count];
         let mut collapsed_intervals = vec![Vec::new(); count];
         for (input, slots) in pending_slots.iter_mut().enumerate() {
@@ -1697,6 +1739,7 @@ impl Engine {
                 let (descriptor, evicted) = find(&slot, digest, duration)?;
                 let mut batch = (|| -> DecodeResult<Batch> {
                     Ok(Batch {
+                        raw_len: 0,
                         descriptor,
                         shift: StateCodec::get(&mut r)?,
                         new_epoch: StateCodec::get(&mut r)?,
@@ -1712,9 +1755,16 @@ impl Engine {
                 let mut raw = if batch.descriptor.gap() {
                     DemuxOutput::default()
                 } else {
-                    session
-                        .load(input, &mut lane.map, &batch.descriptor, None)
-                        .await?
+                    let (data, len) = session
+                        .load(
+                            input,
+                            &mut lane.map,
+                            &batch.descriptor,
+                            LoadMode::Replay(&mut staged[input]),
+                        )
+                        .await?;
+                    batch.raw_len = len;
+                    data
                 };
                 if batch.descriptor.map().is_none() && !batch.new_epoch {
                     // TS parameter sets may be carried from an earlier segment
@@ -1944,6 +1994,6 @@ impl Engine {
         if engine.bytes != 0 {
             let _ = engine.report(session)?;
         }
-        Ok(engine)
+        Ok((engine, staged))
     }
 }

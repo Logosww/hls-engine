@@ -164,6 +164,19 @@ impl SessionCore {
         self.blocked(false);
         result
     }
+    fn account_write(&self, engine: &mut Engine, len: usize, prefix: u64) -> EngineResult<()> {
+        let added = (len as u64)
+            .checked_add(prefix)
+            .ok_or_else(|| fail(EngineErrorKind::TimeOverflow))?;
+        engine.bytes = engine
+            .bytes
+            .checked_add(added)
+            .ok_or_else(|| fail(EngineErrorKind::TimeOverflow))?;
+        // The current part is always bounded by the checked total.
+        engine.part_bytes += added;
+        self.shared.inner.lock().unwrap().bytes_written = engine.bytes;
+        Ok(())
+    }
     async fn complete_output<T: Target>(
         &self,
         target: &mut T,
@@ -179,13 +192,14 @@ impl SessionCore {
             .checked_sub(engine.part_bytes)
             .and_then(|b| b.checked_add(report.media.bytes_written))
             .ok_or_else(|| fail(EngineErrorKind::TimeOverflow))?;
-        self.record_output(&report);
+        self.record_output(&report, engine.bytes);
         engine.outputs.push_back(report.clone());
         engine.retain_history(self);
         self.emit(EngineEvent::Output(report))
     }
-    fn record_output(&self, report: &EngineOutputReport) {
+    fn record_output(&self, report: &EngineOutputReport, total: u64) {
         let mut state = self.shared.inner.lock().unwrap();
+        state.bytes_written = total;
         state.completed.push_back(report.clone());
         while state.completed.len() > self.options.limits.history {
             state.completed.pop_front();
@@ -212,9 +226,9 @@ impl SessionCore {
         let prepared = if let Some(checkpoint) = &self.recovery {
             Engine::restore(self, &checkpoint.state).await
         } else {
-            Engine::prepare(self).await
+            Engine::prepare(self).await.map(|engine| (engine, vec![]))
         };
-        let mut engine = match prepared {
+        let (mut engine, staged) = match prepared {
             Ok(engine) => engine,
             Err(error) if error.kind() == EngineErrorKind::EmptyInput => {
                 let reason = {
@@ -246,6 +260,7 @@ impl SessionCore {
                     mappings: vec![],
                     truncated: false,
                     peaks: state.peaks.clone(),
+                    downloads: state.downloads,
                 });
             }
             Err(error) => return Err(error),
@@ -284,6 +299,15 @@ impl SessionCore {
         let (tracks, offsets) = engine.mux_tracks(self);
         self.wait(target.begin(self, &engine)).await?;
         let mut writer = self.wait(target.acquire(request(&engine))).await?;
+        if self.recovery.is_some() {
+            // Acquisition verified the output prefix and any sidecars. Publish all
+            // re-admitted inputs atomically, without counting validation reads.
+            let mut state = self.shared.inner.lock().unwrap();
+            state.bytes_written = engine.bytes;
+            for (lane, bytes) in state.lanes.iter_mut().zip(staged) {
+                lane.progress.bytes = bytes;
+            }
+        }
         let mut mux = if let Some(checkpoint) = &self.recovery
             && checkpoint.bytes != 0
         {
@@ -294,8 +318,7 @@ impl SessionCore {
                 .write_header_with_offsets(&offsets)
                 .map_err(output_error)?;
             self.write(&mut writer, &header).await?;
-            engine.bytes += header.len() as u64 + target.prefix_bytes();
-            engine.part_bytes += header.len() as u64 + target.prefix_bytes();
+            self.account_write(&mut engine, header.len(), target.prefix_bytes())?;
             mux
         };
         let terminal = self.recovery.as_ref().is_some_and(|c| c.finalizing);
@@ -316,7 +339,7 @@ impl SessionCore {
                         .map_err(media_error)?,
                     presentation_start: batch.shift,
                 })?;
-                self.commit(input, &batch.descriptor, engine.bytes)?;
+                self.commit(input, &batch.descriptor, batch.raw_len, engine.bytes)?;
                 self.wait(target.checkpoint(
                     &mut writer,
                     self,
@@ -348,7 +371,7 @@ impl SessionCore {
                         .checked_sub(engine.part_bytes)
                         .and_then(|n| n.checked_add(old.media.bytes_written))
                         .ok_or_else(|| fail(EngineErrorKind::TimeOverflow))?;
-                    self.record_output(&old);
+                    self.record_output(&old, engine.bytes);
                     engine.outputs.push_back(old.clone());
                     engine.retain_history(self);
                     self.emit(EngineEvent::Output(old))?;
@@ -363,8 +386,7 @@ impl SessionCore {
                         .write_header_with_offsets(&offsets)
                         .map_err(output_error)?;
                     self.write(&mut writer, &header).await?;
-                    engine.bytes += header.len() as u64 + target.prefix_bytes();
-                    engine.part_bytes += header.len() as u64 + target.prefix_bytes();
+                    self.account_write(&mut engine, header.len(), target.prefix_bytes())?;
                     continue;
                 }
                 let previous = engine.output_report();
@@ -383,7 +405,7 @@ impl SessionCore {
                     .checked_sub(previous_bytes)
                     .and_then(|b| b.checked_add(old.media.bytes_written))
                     .ok_or_else(|| fail(EngineErrorKind::TimeOverflow))?;
-                self.record_output(&old);
+                self.record_output(&old, engine.bytes);
                 engine.outputs.push_back(old.clone());
                 engine.retain_history(self);
                 self.emit(EngineEvent::Output(old))?;
@@ -393,8 +415,7 @@ impl SessionCore {
                     .write_header_with_offsets(&offsets)
                     .map_err(output_error)?;
                 self.write(&mut writer, &header).await?;
-                engine.bytes += header.len() as u64 + target.prefix_bytes();
-                engine.part_bytes += header.len() as u64 + target.prefix_bytes();
+                self.account_write(&mut engine, header.len(), target.prefix_bytes())?;
                 continue;
             }
             let mapping_count = engine.mappings.len();
@@ -407,11 +428,7 @@ impl SessionCore {
             };
             drop(grouped);
             self.write(&mut writer, &fragment).await?;
-            engine.bytes = engine
-                .bytes
-                .checked_add(fragment.len() as u64)
-                .ok_or_else(|| fail(EngineErrorKind::TimeOverflow))?;
-            engine.part_bytes += fragment.len() as u64;
+            self.account_write(&mut engine, fragment.len(), 0)?;
             engine.segments += 1;
             for mapping in engine.mappings.iter().skip(mapping_count) {
                 self.emit(EngineEvent::Mapping(mapping.clone()))?;
@@ -419,7 +436,7 @@ impl SessionCore {
             engine.retain_history(self);
             engine.budget(self)?;
             self.commit_subtitles().await?;
-            self.commit(input, &batch.descriptor, engine.bytes)?;
+            self.commit(input, &batch.descriptor, batch.raw_len, engine.bytes)?;
             self.wait(target.checkpoint(&mut writer, self, &engine, mux.next_sequence(), false))
                 .await?;
             if self
@@ -430,6 +447,7 @@ impl SessionCore {
                 self.handle().drain(EngineEndReason::DurationLimit);
             }
         }
+        engine.downloads.clear();
         self.handle().drain(EngineEndReason::Eof);
         if let Some(shared) = &self.multi {
             let (subtitles, end) = shared.lock().unwrap().drain_subtitles(
@@ -443,8 +461,7 @@ impl SessionCore {
                 grouped.extend(subtitles);
                 let fragment = mux.write_fragment(&grouped).map_err(output_error)?;
                 self.write(&mut writer, &fragment).await?;
-                engine.bytes += fragment.len() as u64;
-                engine.part_bytes += fragment.len() as u64;
+                self.account_write(&mut engine, fragment.len(), 0)?;
             }
             engine.duration = max(engine.duration, end)?;
         }

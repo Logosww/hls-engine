@@ -57,6 +57,100 @@ or speculative key state. Recovery validates replay through the existing serial
 path before opening the download window. Concurrency and window size may change
 when resuming an existing checkpoint.
 
+## Session metrics
+
+The local 1.5.0-rc.1 candidate adds the same read-only API on Native and WASM.
+For bridge testing, use a local Cargo path dependency with `features = ["serde"]`.
+Run `cargo run --locked --features serde --example engine_demo` for snapshots
+before the first commit and after output completion. The
+[WASM recorder](../examples/continuous_wasm.rs) exposes the same JSON via
+`metrics()`.
+
+Keep an `EngineHandle` before starting the writer. Each `handle.metrics()` returns
+an owned `EngineMetrics` snapshot under one lock. It is safe inside an event
+callback, while paused or under backpressure. Reading it performs no I/O and
+does not poll any future. Use one snapshot when comparing fields.
+
+| Rust accessor | Diagnostic JSON | Meaning |
+| --- | --- | --- |
+| `metrics.scope()` | `scope` | `"session"` for input bytes and download peaks |
+| `metrics.inputs()` or `handle.progress()` | `inputs[]` | One `EngineInputProgress` per selected media input, keyed by `input_id` |
+| `input.downloaded_bytes()` | `downloaded_bytes` | Validated media consumed in order at the existing `downloaded()` point |
+| `input.committed_bytes()` | `committed_bytes` | Original lengths of logically committed segments, updated with the watermark |
+| `input.map_bytes()` | `map_bytes` | Initialization bytes loaded on cache misses, including reloads |
+| `metrics.downloads()` or `report.media().download_stats()` | `downloads` | One shared `EngineDownloadStats` window |
+| `metrics.bytes_written()` or `report.media().bytes_written()` | `bytes_written` | Absolute engine output across all parts |
+
+Media and MAP lengths use the selected resource range before whole-resource or
+sample decryption. Count a segment once across probing, embedded tracks, sample
+trimming and split replay. A committed range-scan segment counts in full even
+when it emits no samples. GAPs contribute zero media bytes. Different logical
+positions, generations and inputs count independently even with identical URLs.
+A later demux or write failure retains consumed bytes. Discarded prefetch and
+failed validation contribute zero media bytes. Totals saturate at `u64::MAX`.
+Sum each metric over inputs separately. Leave unknown totals unset. Keep HTTP
+traffic, retries, cache hits, manifests, keys and sidecars out of these totals.
+
+`EngineEvent::Committed { input, bytes }` carries the updated input and the
+absolute output count at that commit. Never sum event byte values. A logical
+commit need not imply durable publication. Classic MP4 finalization can revise
+the current part's size. Await success and use the final media report for the
+completed size, including parts evicted from retained history.
+
+### Window and lifetime
+
+Each download accessor has the same snake_case JSON name. `in_flight()` counts
+pending futures including those waiting for another poll. `ready()` includes
+errors waiting for ordered delivery. Their sum is bounded by download concurrency.
+`reserved_bytes()` covers both kinds of slots. `buffered_bytes()` counts only
+successful ready payloads and cannot exceed the reservation. A full byte budget
+can prevent another read even with a free slot. `peak_buffered_bytes()` captures
+even a ready result consumed in the same poll. Serial mode bypasses the window
+and reports five zeros.
+
+The window excludes Source internals, MAP caches, key material, decryption,
+sample queues and output buffers. For queue and sample limits see `EnginePeaks`.
+Measure process memory separately. After success, failure, cancellation or
+writer drop, a retained handle shows zero current occupancy and retains the
+session peak and cumulative counters. A generation change, playlist slide,
+output split or history truncation does not reset them.
+
+### Recovery and bridge compatibility
+
+Restored segment counts, watermarks and output may include checkpoint history.
+Input byte counters and the window start fresh. A pending resource contributes
+once when replay and output validation succeed, then contributes to committed
+bytes at its actual commit. Validation-only reads and offline completion add no
+input bytes. No new statistics enter checkpoint schemas 2, 3 or 4. For a restart
+or a separate AAC repair attempt, reconcile a host baseline against the selected
+input and watermark before combining progress across sessions.
+
+Diagnostic report schema 1 adds the three byte fields to each input and
+`downloads` to `media`. Strict consumers should allow these fields before
+upgrading and treat absent fields from 1.4 as unavailable. The standalone
+snapshot includes `scope`. Byte values and wide counters are decimal strings.
+Use `BigInt` in JavaScript, keeping the strings for JSON round trips. Slot counts
+are JSON numbers. The bridge can map names to camelCase. A snapshot while the
+first of two downloads is pending looks like this.
+
+```json
+{
+  "scope": "session",
+  "inputs": [{
+    "input_id": "primary", "total": null, "discovered": "2", "accepted": "2",
+    "downloaded": "0", "downloaded_bytes": "0", "committed_bytes": "0",
+    "map_bytes": "0", "decrypted": "0", "committed": "0", "committed_slot": null
+  }],
+  "downloads": {
+    "in_flight": 1, "ready": 1, "reserved_bytes": "8388608",
+    "buffered_bytes": "1048576", "peak_buffered_bytes": "1048576"
+  },
+  "bytes_written": "0"
+}
+```
+
+See [measurement results](benchmarks.md#session-metrics) for polling costs.
+
 ## Native file finalization
 
 Native `write_to_file` and `write_to_files` accept an optional classic MP4

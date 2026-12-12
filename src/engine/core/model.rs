@@ -518,8 +518,73 @@ pub(crate) struct CoreInputs {
     pub(super) inputs: Vec<EngineInput>,
 }
 
+/// Deliberately excluded from the checkpoint codec.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct SessionBytes {
+    pub downloaded: u64,
+    pub committed: u64,
+    pub map: u64,
+}
+
+/// Shared speculative media window across all inputs. Serial reads bypass it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EngineDownloadStats {
+    pub(super) in_flight: usize,
+    pub(super) ready: usize,
+    pub(super) reserved_bytes: u64,
+    pub(super) buffered_bytes: u64,
+    pub(super) peak_buffered_bytes: u64,
+}
+impl EngineDownloadStats {
+    /// Occupied slots awaiting completion, including futures waiting for a poll.
+    pub fn in_flight(&self) -> usize {
+        self.in_flight
+    }
+    /// Unconsumed results, including errors awaiting ordered delivery.
+    pub fn ready(&self) -> usize {
+        self.ready
+    }
+    /// Range lengths or resource limits reserved by all occupied slots.
+    pub fn reserved_bytes(&self) -> u64 {
+        self.reserved_bytes
+    }
+    /// Raw data held by successful ready slots.
+    pub fn buffered_bytes(&self) -> u64 {
+        self.buffered_bytes
+    }
+    /// Maximum buffered bytes observed at any transition in this session.
+    pub fn peak_buffered_bytes(&self) -> u64 {
+        self.peak_buffered_bytes
+    }
+}
+
+/// Owned snapshot from one instant. Input byte counters saturate at u64::MAX.
+#[derive(Debug, Clone)]
+pub struct EngineMetrics {
+    pub(super) inputs: Vec<EngineInputProgress>,
+    pub(super) downloads: EngineDownloadStats,
+    pub(super) bytes_written: u64,
+}
+impl EngineMetrics {
+    /// Applies to input bytes and download peaks. Segment counts and output may resume.
+    pub fn scope(&self) -> &'static str {
+        "session"
+    }
+    pub fn inputs(&self) -> &[EngineInputProgress] {
+        &self.inputs
+    }
+    pub fn downloads(&self) -> &EngineDownloadStats {
+        &self.downloads
+    }
+    /// Absolute engine output count. Classic finalization can revise this value.
+    pub fn bytes_written(&self) -> u64 {
+        self.bytes_written
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EngineInputProgress {
+    pub(super) bytes: SessionBytes,
     pub(super) input: InputId,
     pub(super) discovered: u64,
     pub(super) accepted: u64,
@@ -549,6 +614,18 @@ impl EngineInputProgress {
     }
     pub fn committed(&self) -> u64 {
         self.committed
+    }
+    /// Validated media consumed in order this session, measured before decryption.
+    pub fn downloaded_bytes(&self) -> u64 {
+        self.bytes.downloaded
+    }
+    /// Original media bytes logically committed this session, excluding MAPs.
+    pub fn committed_bytes(&self) -> u64 {
+        self.bytes.committed
+    }
+    /// Raw initialization bytes loaded this session, excluding MAP cache hits.
+    pub fn map_bytes(&self) -> u64 {
+        self.bytes.map
     }
     pub fn committed_slot(&self) -> Option<&SegmentSlot> {
         self.watermark.as_ref()
@@ -669,6 +746,7 @@ impl EnginePeaks {
 }
 #[derive(Debug, Clone)]
 pub struct EngineMediaReport {
+    pub(super) downloads: EngineDownloadStats,
     pub(super) aac_repairs: Option<Vec<AacRepairSummary>>,
     pub(super) reason: EngineEndReason,
     pub(super) inputs: Vec<EngineInputProgress>,
@@ -683,6 +761,10 @@ pub struct EngineMediaReport {
     pub(super) peaks: EnginePeaks,
 }
 impl EngineMediaReport {
+    /// Drained download window with the session high-water mark.
+    pub fn download_stats(&self) -> &EngineDownloadStats {
+        &self.downloads
+    }
     pub fn aac_repairs(&self) -> Option<&[AacRepairSummary]> {
         self.aac_repairs.as_deref()
     }
@@ -744,7 +826,7 @@ state_struct!(EngineInputProgress {
     decrypted,
     committed,
     watermark
-});
+}, default: bytes);
 state_struct!(EngineOutputReport {
     index,
     collected_bytes,

@@ -324,6 +324,11 @@ impl EngineHandle {
         self.core.shared.signal.wake();
         Ok(())
     }
+    /// Read input progress, the shared download window and output under one lock.
+    /// Safe inside event callbacks. Does not poll the writer or perform I/O.
+    pub fn metrics(&self) -> EngineMetrics {
+        self.core.metrics()
+    }
     pub fn progress(&self) -> Vec<EngineInputProgress> {
         self.core.progress()
     }

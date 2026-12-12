@@ -14,6 +14,10 @@ parsing belong to the application. The engine does not transcode media.
 hls-engine = "1.4"
 ```
 
+The local 1.5.0-rc.1 candidate adds [session metrics](docs/engine.md#session-metrics)
+for consumed and committed media bytes, MAP loads, the download window and output.
+Run `cargo run --locked --features serde --example engine_demo` from this checkout.
+
 Disable `default-source` with `default-features = false` to provide your own
 `Source` without the built-in reqwest dependency. WASM builds use this option.
 

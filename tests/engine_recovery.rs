@@ -278,11 +278,23 @@ async fn corrupted_prefix_is_not_truncated_or_overwritten() {
     bytes.extend_from_slice(b"tail must remain");
     std::fs::write(&partial, &bytes).unwrap();
     let (options, _) = capture(false);
-    let error = create(Some(cp), true, false)
+    let resumed = create(Some(cp), true, false);
+    let handle = resumed.handle();
+    let error = resumed
         .write_recoverable_to_file(&path, options)
         .await
         .unwrap_err();
     assert_eq!(error.kind(), EngineErrorKind::ResumeCorruption);
+    for input in handle.metrics().inputs() {
+        assert_eq!(
+            (
+                input.downloaded_bytes(),
+                input.committed_bytes(),
+                input.map_bytes()
+            ),
+            (0, 0, 0)
+        );
+    }
     assert_eq!(std::fs::read(partial).unwrap(), bytes);
     assert!(!path.exists());
 }
@@ -786,10 +798,31 @@ async fn completed_fmp4_verifies_final_file_after_partial_cleanup() {
     assert!(cp.is_completed());
     std::fs::remove_file(partial(&path)).unwrap();
     let (options, _) = capture(false);
-    let report = create(Some(cp.clone()), false, false)
+    let resumed = create(Some(cp.clone()), false, false);
+    let handle = resumed.handle();
+    let report = resumed
         .write_recoverable_to_file(&path, options)
         .await
         .unwrap();
+    assert_eq!(
+        handle.metrics().bytes_written(),
+        report.media().bytes_written()
+    );
+    assert_eq!(
+        handle.metrics().downloads(),
+        &EngineDownloadStats::default()
+    );
+    for input in report.media().inputs() {
+        assert!(input.committed() > 0);
+        assert_eq!(
+            (
+                input.downloaded_bytes(),
+                input.committed_bytes(),
+                input.map_bytes()
+            ),
+            (0, 0, 0)
+        );
+    }
     let mut before = std::fs::read(&path).unwrap();
     assert_eq!(report.media().bytes_written(), before.len() as u64);
     before[32] ^= 1;
@@ -1339,19 +1372,48 @@ async fn evicted_ts_lookahead_preserves_gap_timing_and_collapse() {
                     .unwrap();
                 s
             };
-            let temp = Temp::new();
-            let (options, latest) = capture(true);
-            make(None, 0, false)
-                .write_recoverable_to_file(temp.output(), options)
+            let a = include_bytes!("fixtures/media/ts_avc_regular/seg0.ts").len() as u64;
+            let b = include_bytes!("fixtures/media/ts_avc_regular/seg1.ts").len() as u64;
+            let c = include_bytes!("fixtures/media/ts_avc_regular/seg2.ts").len() as u64;
+            let interrupt = |temp: &Temp| {
+                let path = temp.output();
+                let session = make(None, 0, false);
+                async move {
+                    let (options, latest) = capture(true);
+                    let handle = session.handle();
+                    session
+                        .write_recoverable_to_file(path, options)
+                        .await
+                        .unwrap_err();
+                    let input = &handle.progress()[0];
+                    assert_eq!(input.committed_bytes(), a);
+                    assert_eq!(input.downloaded_bytes(), a + b);
+                    latest.lock().unwrap().clone().unwrap()
+                }
+            };
+            // B is pending in the checkpoint. Only a successful re-admission
+            // includes it in the resumed session. A stays behind the watermark.
+            let replay = Temp::new();
+            let cp = interrupt(&replay).await;
+            let report = make(Some(cp), 0, false)
+                .write_recoverable_to_file(replay.output(), capture(false).0)
                 .await
-                .unwrap_err();
-            let cp = latest.lock().unwrap().clone().unwrap();
+                .unwrap();
+            let input = &report.media().inputs()[0];
+            assert_eq!(input.downloaded_bytes(), b + c);
+            assert_eq!(input.committed_bytes(), b + c);
+            assert_eq!(input.committed(), 3);
+
+            let temp = Temp::new();
+            let cp = interrupt(&temp).await;
             let (options, _) = capture(false);
             let report = make(Some(cp), 2, false)
                 .write_recoverable_to_file(temp.output(), options)
                 .await
                 .unwrap_or_else(|e| panic!("{policy:?} {gaps:?}: {e:?}"));
             assert_eq!(report.media().gap_count(), 1);
+            assert_eq!(report.media().inputs()[0].downloaded_bytes(), c);
+            assert_eq!(report.media().inputs()[0].committed_bytes(), c);
             assert_eq!(report.media().inputs()[0].committed(), 3);
             let reference = Temp::new();
             let (options, _) = capture(false);

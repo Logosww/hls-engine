@@ -107,3 +107,46 @@ because a brief Clippy compilation overlapped that early group; its table uses
 the separate sequential confirmation run. All 2 GiB and 8 GiB observations are
 included, with no outlier trimming. No compilation overlapped the confirmation
 batch. All measured outputs passed the faststart and sample-probe checks.
+
+## Session metrics
+
+Local comparison on 2026-12-12, macOS 27.3 arm64, rustc 1.100.0, release
+builds without default features. The control was 1.4.0 at `0349c41`. The candidate
+was 1.5.0-rc.1. Both ran the same four-slot, single-input fragmented MP4 workload
+using MemorySource and a current-thread Tokio runtime. Each logical segment
+reuses a 24,955-byte clear AAC fMP4 resource after a discontinuity. The test
+retains four history entries. Timing begins after snapshot admission and covers
+the writer through completion. Throughput divides raw media bytes by elapsed
+time. Peak live bytes measure requested allocations with the shared counting
+allocator, including the admitted queue. RSS and allocator page retention are
+outside this measurement.
+
+Medians below cover two batches of ten measured processes per version and mode.
+Each batch discarded two warmups per version and mode and alternated which
+version ran first. The poller waits 1 ms between reads on a separate thread.
+It calls `progress()` on 1.4 and `metrics()` on the candidate. Slow mode keeps
+polling and also makes every write wait for a 1 ms Tokio timer. Actual wake
+intervals vary with the OS. The Git checkout includes individual runs in
+`docs/benchmarks/session-metrics-2026-12-12.csv`.
+
+| Mode | Segments | 1.4 MiB/s | RC MiB/s | 1.4 peak bytes | RC peak bytes | Events each | Output bytes each |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| No reads | 2,048 | 210.373 | 210.429 | 1,946,373 | 1,946,573 | 4,101 | 53,049,959 |
+| Poll | 2,048 | 210.335 | 210.342 | 1,946,699 | 1,946,899 | 4,101 | 53,049,959 |
+| Slow writer with polling | 128 | 9.122 | 9.130 | 368,523 | 368,723 | 261 | 3,316,199 |
+
+Median throughput differences were below 0.1% in this workload. Median peak
+live allocations rose by 200 bytes per mode. Every paired run produced the
+same event count and output length. These results characterize local processing
+and backpressure. Network and downstream bridge costs require separate tests.
+
+Run the candidate from the checkout with the following commands. To reproduce
+the control, copy `examples/metrics_budget.rs` into a 1.4.0 checkout, replace
+`handle.metrics()` with `handle.progress()` and use the same commands.
+
+```sh
+cargo build --locked --release --no-default-features --example metrics_budget
+target/release/examples/metrics_budget idle
+target/release/examples/metrics_budget poll
+target/release/examples/metrics_budget slow
+```

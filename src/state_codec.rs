@@ -140,12 +140,13 @@ impl<A: StateCodec, B: StateCodec, C: StateCodec> StateCodec for (A, B, C) {
         Ok((A::get(r)?, B::get(r)?, C::get(r)?))
     }
 }
+// An optional session-local field is initialized on decode and occupies no archive bytes.
 macro_rules! state_struct {
-    ($name:ty {$($field:ident),* $(,)?}) => {
+    ($name:ty {$($field:ident),* $(,)?} $(, default: $default:ident)?) => {
         impl $crate::state_codec::StateCodec for $name {
             fn put(&self, out: &mut Vec<u8>) { $( $crate::state_codec::StateCodec::put(&self.$field, out); )* }
             fn get(r: &mut $crate::state_codec::Reader<'_>) -> $crate::state_codec::DecodeResult<Self> {
-                Ok(Self { $($field: $crate::state_codec::StateCodec::get(r)?),* })
+                Ok(Self { $($field: $crate::state_codec::StateCodec::get(r)?,)* $($default: Default::default())? })
             }
         }
     };

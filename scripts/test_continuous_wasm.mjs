@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -10,8 +11,20 @@ for(const file of await fs.readdir(folder))if(file.endsWith('.mp4')||file.endsWi
 const recorder=new wasm.Recorder(resources);
 const text=(await fs.readFile(path.join(folder,'input.m3u8'),'utf8')).replace('#EXT-X-ENDLIST','').replace(/#EXT-X-PLAYLIST-TYPE:.*\n/,'');
 await recorder.accept(text,'https://example.test/input.m3u8','9007199254740993');
+const before=JSON.parse(recorder.metrics());
+assert.equal(before.scope,'session');
+assert.equal(before.inputs[0].downloaded_bytes,'0');
 let size=0,calls=0;
 const sink=new WritableStream({async write(bytes){calls++;size+=bytes.length;await new Promise(r=>setTimeout(r,0));recorder.stop();}}).getWriter();
 const report=JSON.parse(await recorder.run(bytes=>sink.write(bytes)));await sink.close();
 if(report.media.end_reason!=='Stop'||BigInt(report.media.bytes_written)!==BigInt(size)||calls<2)throw new Error('continuous example failed');
+const after=JSON.parse(recorder.metrics());
+assert.deepEqual(after.inputs,report.media.inputs);
+assert.deepEqual(after.downloads,report.media.downloads);
+assert.equal(after.bytes_written,String(size));
+assert.equal(after.downloads.reserved_bytes,'0');
+assert.equal(after.inputs[0].map_bytes,String(resources['https://example.test/init.mp4'].length));
+const media=Object.entries(resources).filter(([name])=>name.endsWith('.m4s')).reduce((sum,[,data])=>sum+data.length,0);
+assert.equal(after.inputs[0].committed_bytes,String(media));
+assert.equal(after.inputs[0].downloaded_bytes,String(media));
 recorder.free();console.log(JSON.stringify({status:'PASS',bytes:size,writes:calls}));

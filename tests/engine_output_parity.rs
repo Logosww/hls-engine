@@ -152,8 +152,10 @@ async fn classic_and_fragmented_preserve_decoded_payloads_across_gaps() {
             let classic_path = directory.join(format!(
                 "{format:?}-{strategy:?}-{reserve}-{recoverable}.mp4"
             ));
+            let engine = session();
+            let handle = engine.handle();
             let classic_report = if recoverable {
-                session()
+                engine
                     .write_recoverable_to_file(
                         &classic_path,
                         RecoveryOptions::new(Arc::new(|_| Ok(())))
@@ -164,7 +166,7 @@ async fn classic_and_fragmented_preserve_decoded_payloads_across_gaps() {
                     .await
                     .unwrap()
             } else {
-                session()
+                engine
                     .write_to_file(
                         &classic_path,
                         FileOutputOptions::default()
@@ -175,6 +177,21 @@ async fn classic_and_fragmented_preserve_decoded_payloads_across_gaps() {
                     .await
                     .unwrap()
             };
+            let metrics = handle.metrics();
+            assert_eq!(
+                metrics.bytes_written(),
+                classic_report.media().bytes_written()
+            );
+            assert_eq!(
+                metrics.bytes_written(),
+                std::fs::metadata(&classic_path).unwrap().len()
+            );
+            assert_eq!(metrics.downloads(), classic_report.media().download_stats());
+            let expected = &fragmented_report.media().inputs()[0];
+            let input = &metrics.inputs()[0];
+            assert_eq!(input.downloaded_bytes(), expected.downloaded_bytes());
+            assert_eq!(input.committed_bytes(), expected.committed_bytes());
+            assert_eq!(input.map_bytes(), expected.map_bytes());
             assert_eq!(classic_report.tracks().len(), 2);
             for (a, b) in classic_report
                 .tracks()

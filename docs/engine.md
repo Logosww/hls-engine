@@ -59,8 +59,8 @@ when resuming an existing checkpoint.
 
 ## Session metrics
 
-The local 1.5.0-rc.1 candidate adds the same read-only API on Native and WASM.
-For bridge testing, use a local Cargo path dependency with `features = ["serde"]`.
+Version 1.5.0 adds the same read-only API on Native and WASM.
+Enable `features = ["serde"]` for JSON bridge integration.
 Run `cargo run --locked --features serde --example engine_demo` for snapshots
 before the first commit and after output completion. The
 [WASM recorder](../examples/continuous_wasm.rs) exposes the same JSON via

@@ -11,10 +11,10 @@ parsing belong to the application. The engine does not transcode media.
 
 ```toml
 [dependencies]
-hls-engine = "1.4"
+hls-engine = "1.5"
 ```
 
-The local 1.5.0-rc.1 candidate adds [session metrics](docs/engine.md#session-metrics)
+Version 1.5.0 adds [session metrics](docs/engine.md#session-metrics)
 for consumed and committed media bytes, MAP loads, the download window and output.
 Run `cargo run --locked --features serde --example engine_demo` from this checkout.
 
@@ -29,7 +29,7 @@ Disable `default-source` with `default-features = false` to provide your own
 
 ## Inspect selected media
 
-The 1.5.0 candidate also provides a [bounded media probe](docs/probe.md).
+Version 1.5.0 also provides a [bounded media probe](docs/probe.md).
 Call `probe(ProbeRequest::new(input, snapshot)).await` to inspect actual
 media before creating an output. Unverified inputs remain visible, including
 external audio skipped by a shared budget. Run the offline bridge example

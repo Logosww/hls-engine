@@ -59,7 +59,7 @@ pub(crate) mod bit_reader {
 pub(crate) mod aac {
     use crate::error::{Error, Result};
 
-    const SAMPLE_RATES: [u32; 13] = [
+    pub(crate) const SAMPLE_RATES: [u32; 13] = [
         96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
         8_000, 7_350,
     ];

@@ -14,6 +14,8 @@ mod download;
 mod engine;
 use download::Downloads;
 mod model;
+mod probe;
+pub use probe::*;
 mod multitrack;
 mod sidecar;
 mod subtitles;
@@ -91,6 +93,7 @@ impl SessionCore {
         });
         let settings = SourceSessionOptions {
             demand_driven: true,
+            probe_limit: false,
             max_resource_bytes: Some(options.resources.max_resource_bytes()),
         };
         let keep_embedded = inputs.inputs.len() == 1;

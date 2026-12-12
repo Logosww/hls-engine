@@ -660,6 +660,16 @@ impl PlaylistSnapshot {
         samples: bool,
         gcm: bool,
     ) -> Result<(), PlaylistRejection> {
+        self.validate_descriptors(&self.0.segments, timeline, samples, gcm)
+    }
+    // A bounded probe must not traverse, or reject, unexamined future epochs.
+    pub(crate) fn validate_descriptors(
+        &self,
+        descriptors: &[SegmentDescriptor],
+        timeline: bool,
+        samples: bool,
+        gcm: bool,
+    ) -> Result<(), PlaylistRejection> {
         let target = self
             .0
             .target_duration
@@ -670,7 +680,7 @@ impl PlaylistSnapshot {
         if !self.0.retained_tags.is_empty() {
             return Err(PlaylistRejection::UnvalidatedTag);
         }
-        for segment in &self.0.segments {
+        for segment in descriptors {
             let scale = u64::from(segment.duration.timescale);
             let rounded = segment.duration.ticks / scale
                 + u64::from((segment.duration.ticks % scale) * 2 >= scale);

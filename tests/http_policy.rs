@@ -299,3 +299,51 @@ async fn prefetch_enforces_response_size_limit() {
 #[allow(dead_code)]
 #[path = "support/sample_crypto.rs"]
 mod sample;
+
+#[tokio::test]
+async fn probe_counts_one_logical_read_across_retries_and_distinguishes_policy_caps() {
+    use hls_engine::{playlist::*, *};
+    for (hard_limit, retries) in [(None, 0), (None, 1), (Some(2), 1)] {
+        let mut replies =
+            vec![response("503 Service Unavailable", "Content-Length: 0\r\n", ""); retries];
+        replies.push(response(
+            "200 OK",
+            "Transfer-Encoding: chunked\r\n",
+            "5\r\nabcde\r\n0\r\n\r\n",
+        ));
+        let server = start_server(replies, Duration::from_millis(2)).await;
+        let id = InputId::new("primary").unwrap();
+        let snap = parse_playlist_snapshot(
+            &TextResource {
+                location: server.location.clone(),
+                content: "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nmedia\n".into(),
+            },
+            PlaylistContext::new(id.clone(), 0),
+        )
+        .unwrap();
+        let mut policy = HttpRequestPolicy::default();
+        policy.max_resource_bytes = hard_limit;
+        policy.max_retries = retries as u32;
+        policy.backoff_base = Duration::ZERO;
+        let source = Arc::new(ReqwestSource::with_concurrency(4).with_request_policy(policy));
+        let result = probe(
+            ProbeRequest::new(EngineInput::new(id, source), snap).with_limits(ProbeLimits {
+                max_total_bytes: 4,
+                ..Default::default()
+            }),
+        )
+        .await;
+        if hard_limit.is_some() {
+            assert_eq!(
+                result.unwrap_err().resource,
+                Some(crypto::resource::ResourceErrorKind::ResourceTooLarge)
+            );
+        } else {
+            let report = result.unwrap();
+            assert_eq!(report.inputs[0].stop_reason, ProbeStopReason::ByteLimit);
+            assert_eq!(report.usage.resource_reads, 1);
+            assert_eq!(report.usage.media_bytes, 0);
+        }
+        assert_eq!(server.requests.load(Ordering::SeqCst), retries + 1);
+    }
+}

@@ -3,14 +3,26 @@
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename_all = "snake_case")
+)]
 pub enum InputContainer {
+    #[cfg_attr(feature = "serde", serde(rename = "ts"))]
     TransportStream,
+    #[cfg_attr(feature = "serde", serde(rename = "fmp4"))]
     FragmentedMp4,
     PackedAac,
     Other,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename_all = "snake_case")
+)]
 pub enum InputEncryption {
     Clear,
     Aes128,
@@ -22,6 +34,11 @@ pub enum InputEncryption {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename_all = "snake_case")
+)]
 pub enum InputCodec {
     Avc,
     Hevc,
@@ -30,6 +47,11 @@ pub enum InputCodec {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename_all = "snake_case")
+)]
 pub enum InputProtectionScheme {
     None,
     Cenc,
@@ -73,6 +95,11 @@ pub enum RangeCapability {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename_all = "snake_case")
+)]
 pub enum CapabilityDimension {
     Container,
     Encryption,

@@ -60,6 +60,7 @@ pub struct TextResource {
 #[derive(Debug, Clone, Default)]
 pub struct SourceSessionOptions {
     pub(crate) demand_driven: bool,
+    pub(crate) probe_limit: bool,
     pub(crate) max_resource_bytes: Option<u64>,
 }
 impl SourceSessionOptions {
@@ -212,6 +213,7 @@ pub struct HttpRequestPolicy {
     pub backoff_max: std::time::Duration,
     /// Maximum response body bytes, including playlists and initialization.
     pub max_resource_bytes: Option<u64>,
+    probe_limit: bool,
 }
 
 #[cfg(feature = "default-source")]
@@ -223,6 +225,7 @@ impl Default for HttpRequestPolicy {
             backoff_base: std::time::Duration::from_millis(200),
             backoff_max: std::time::Duration::from_secs(5),
             max_resource_bytes: None,
+            probe_limit: false,
         }
     }
 }
@@ -417,6 +420,11 @@ impl Source for ReqwestSource {
             session.concurrency = 1;
         }
         if let Some(limit) = options.max_resource_bytes {
+            session.policy.probe_limit = options.probe_limit
+                && session
+                    .policy
+                    .max_resource_bytes
+                    .is_none_or(|hard| limit < hard);
             session.policy.max_resource_bytes = Some(
                 session
                     .policy
@@ -481,7 +489,7 @@ impl Source for ReqwestSource {
             match location {
                 SourceLocation::File(path) => {
                     if let Some(limit) = self.policy.max_resource_bytes {
-                        read_limited_file(path, range, limit).await
+                        read_limited_file(path, range, limit, self.policy.probe_limit).await
                     } else {
                         let bytes = tokio::fs::read(path).await?;
                         apply_range(bytes, range)
@@ -597,6 +605,7 @@ pub struct MemorySource {
     texts: Arc<HashMap<String, String>>,
     bytes: Arc<HashMap<String, Vec<u8>>>,
     max_resource_bytes: Option<u64>,
+    probe_limit: bool,
 }
 
 impl MemorySource {
@@ -614,6 +623,7 @@ impl MemorySource {
             texts: Arc::new(texts),
             bytes: Arc::new(bytes),
             max_resource_bytes: None,
+            probe_limit: false,
         }
     }
 
@@ -637,6 +647,7 @@ impl Source for MemorySource {
     ) -> Option<Arc<dyn Source>> {
         let mut session = self.clone();
         session.max_resource_bytes = options.max_resource_bytes;
+        session.probe_limit = options.probe_limit;
         Some(Arc::new(session))
     }
 
@@ -683,11 +694,10 @@ impl Source for MemorySource {
             } else {
                 bytes.as_slice()
             };
-            if self
-                .max_resource_bytes
-                .is_some_and(|limit| data.len() as u64 > limit)
+            if let Some(limit) = self.max_resource_bytes
+                && data.len() as u64 > limit
             {
-                return Err(resource_limit_error());
+                return Err(resource_limit_error(limit, self.probe_limit));
             }
             Ok(data.to_vec())
         })
@@ -1131,7 +1141,11 @@ async fn fetch_resource(
                 .is_some_and(|n| limit.is_some_and(|max| n > max))
             {
                 return Err((
-                    Error::Http("response exceeds resource size limit".into()),
+                    if policy.probe_limit {
+                        Error::resource_limit_exceeded(limit.unwrap())
+                    } else {
+                        Error::Http("response exceeds resource size limit".into())
+                    },
                     false,
                 ));
             }
@@ -1143,7 +1157,11 @@ async fn fetch_resource(
                     .ok_or_else(|| (Error::Http("response size overflow".into()), false))?;
                 if limit.is_some_and(|max| next > max) {
                     return Err((
-                        Error::Http("response exceeds resource size limit".into()),
+                        if policy.probe_limit {
+                            Error::resource_limit_exceeded(limit.unwrap())
+                        } else {
+                            Error::Http("response exceeds resource size limit".into())
+                        },
                         false,
                     ));
                 }
@@ -1178,16 +1196,44 @@ async fn fetch_resource(
                 attempt += 1;
                 tokio::time::sleep(delay).await;
             }
+            Err((error, _)) if exceeded_limit(&error).is_some() => return Err(error),
             Err((error, _)) => return Err(Error::Http(format!("resource {resource}: {error}"))),
         }
     }
 }
 
 // Preserve v0.5 budget/HTTP variants while classifying them for the additive resource API.
-fn resource_limit_error() -> Error {
+fn resource_limit_error(limit: u64, probe: bool) -> Error {
+    if probe {
+        return Error::resource_limit_exceeded(limit);
+    }
     Error::invalid("resource exceeds configured byte limit")
 }
+#[derive(Debug)]
+struct LimitExceeded(u64);
+impl std::fmt::Display for LimitExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("resource exceeds session byte limit")
+    }
+}
+impl std::error::Error for LimitExceeded {}
+impl Error {
+    /// A Source stopped while enforcing the supplied session byte limit.
+    /// Report the actual bound enforced, including any stricter host policy.
+    pub fn resource_limit_exceeded(limit: u64) -> Self {
+        Self::Io(std::io::Error::other(LimitExceeded(limit)))
+    }
+}
+pub(crate) fn exceeded_limit(error: &Error) -> Option<u64> {
+    if let Error::Io(e) = error {
+        return e.get_ref()?.downcast_ref::<LimitExceeded>().map(|v| v.0);
+    }
+    None
+}
 pub(crate) fn is_resource_limit(error: &Error) -> bool {
+    if exceeded_limit(error).is_some() {
+        return true;
+    }
     match error {
         Error::InvalidInput(message) => message == "resource exceeds configured byte limit",
         Error::Http(message) => {
@@ -1202,6 +1248,7 @@ async fn read_limited_file(
     path: &std::path::Path,
     range: Option<&ByteRange>,
     limit: u64,
+    probe: bool,
 ) -> Result<Vec<u8>> {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
     let mut file = tokio::fs::File::open(path).await?;
@@ -1220,14 +1267,14 @@ async fn read_limited_file(
         length
     };
     if expected > limit {
-        return Err(resource_limit_error());
+        return Err(resource_limit_error(limit, probe));
     }
     let mut bytes = Vec::new();
     // For full files, also catch growth after metadata; range reads stop at the requested end.
     let take = range.map_or(limit.saturating_add(1), |r| r.length);
     file.take(take).read_to_end(&mut bytes).await?;
     if bytes.len() as u64 > limit {
-        return Err(resource_limit_error());
+        return Err(resource_limit_error(limit, probe));
     }
     if range.is_some_and(|r| bytes.len() as u64 != r.length) {
         return Err(Error::invalid("short file range"));

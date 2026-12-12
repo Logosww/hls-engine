@@ -209,7 +209,9 @@ impl SessionCore {
                             Ok(())
                         }
                     },
-                    self.multi.is_some(),
+                    crate::crypto::sample::DemuxMode::Download {
+                        packed: self.multi.is_some(),
+                    },
                 )
                 .await
                 .map_err(|e| {

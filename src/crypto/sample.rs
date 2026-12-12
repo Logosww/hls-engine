@@ -15,6 +15,11 @@ use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename_all = "snake_case")
+)]
 pub enum SampleErrorKind {
     Unsupported,
     InvalidMetadata,
@@ -110,14 +115,22 @@ impl fmt::Display for SampleError {
 }
 impl std::error::Error for SampleError {}
 
+pub(crate) enum DemuxMode {
+    Download { packed: bool },
+    Probe,
+}
 pub(crate) async fn demux_selected(
     session: &ResourceSession,
     request: &ResourceRequest,
     init: Option<&[u8]>,
     bytes: &[u8],
     check: &crate::raw_sample::SampleCheck<'_>,
-    packed: bool,
+    mode: DemuxMode,
 ) -> Result<DemuxOutput, SampleError> {
+    let (packed, probe) = match mode {
+        DemuxMode::Download { packed } => (packed, false),
+        DemuxMode::Probe => (true, true),
+    };
     let packed = packed && (bytes.starts_with(b"ID3") || bytes.first() == Some(&0xff));
     if packed && init.is_some() {
         return Err(SampleError::new(
@@ -140,9 +153,9 @@ pub(crate) async fn demux_selected(
         let result = if packed {
             crate::raw_sample::packed::demux(bytes, None, check).await
         } else if let Some(init) = init {
-            crate::isobmff::demux_isobmff_checked(init, bytes, check)
+            crate::isobmff::demux_isobmff_checked(init, bytes, check, probe)
         } else {
-            crate::mpeg_ts::demux_ts_checked(bytes, check)
+            crate::mpeg_ts::demux_ts_checked(bytes, check, probe)
         };
         return result.map_err(|e| SampleError::new(request.resource(), e));
     }
@@ -171,9 +184,9 @@ pub(crate) async fn demux_selected(
     let result = if packed {
         crate::raw_sample::packed::demux(bytes, Some(&mut hook), check).await
     } else if let Some(init) = init {
-        crate::isobmff::demux_isobmff_with_hook(init, bytes, &mut hook, check).await
+        crate::isobmff::demux_isobmff_with_hook(init, bytes, &mut hook, check, probe).await
     } else {
-        crate::mpeg_ts::demux_ts_with_hook(bytes, &mut hook, check).await
+        crate::mpeg_ts::demux_ts_with_hook(bytes, &mut hook, check, probe).await
     };
     result.map_err(|e| {
         hook.error.unwrap_or_else(|| {

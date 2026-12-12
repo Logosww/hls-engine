@@ -631,41 +631,73 @@ struct Trun {
 
 #[cfg(test)]
 pub(crate) fn demux_isobmff(init: &[u8], segment: &[u8]) -> Result<DemuxOutput> {
-    demux_isobmff_checked(init, segment, &|| Ok(()))
+    demux_isobmff_checked(init, segment, &|| Ok(()), false)
 }
 
 pub(crate) fn demux_isobmff_checked(
     init: &[u8],
     segment: &[u8],
     check: &dyn Fn() -> Result<()>,
+    probe: bool,
 ) -> Result<DemuxOutput> {
-    demux_isobmff_stage(init, segment, check, &mut RawStage::Clear)
+    demux_isobmff_stage(init, segment, check, &mut RawStage::Clear, probe)
 }
 pub(crate) async fn demux_isobmff_with_hook(
     init: &[u8],
     segment: &[u8],
     hook: &mut dyn RawSampleHook,
     check: &crate::raw_sample::SampleCheck<'_>,
+    probe: bool,
 ) -> Result<DemuxOutput> {
     let mut stage = RawStage::collect(hook);
-    demux_isobmff_stage(init, segment, check, &mut stage)?;
+    demux_isobmff_stage(init, segment, check, &mut stage, probe)?;
     let mut stage = stage.resolve(hook, check).await?;
     hook.resolved();
-    demux_isobmff_stage(init, segment, check, &mut stage)
+    demux_isobmff_stage(init, segment, check, &mut stage, probe)
 }
 fn demux_isobmff_stage(
     init: &[u8],
     segment: &[u8],
     check: &dyn Fn() -> Result<()>,
     stage: &mut RawStage,
+    probe: bool,
 ) -> Result<DemuxOutput> {
     check()?;
     let tracks = parse_init_segment(init)?;
+    let mut output = track_config(&tracks);
+    if let Err(e) = parse_media_segment(segment, &tracks, &mut output, check, stage)
+        && !(probe && output.configuration_changed)
+    {
+        return Err(e);
+    }
+    Ok(output)
+}
+
+/// MAP configurations are evidence even when no media fits the remaining budget.
+pub(crate) fn probe_init(init: &[u8]) -> Result<DemuxOutput> {
+    let tracks = parse_init_segment(init)?;
+    let mut output = track_config(&tracks);
+    for track in tracks {
+        match track.kind {
+            StreamKind::Aac => {
+                output.saw_audio = true;
+                output.audio_timescale = Some(track.timescale);
+            }
+            _ => {
+                output.saw_video = true;
+                output.video_timescale = Some(track.timescale);
+            }
+        }
+    }
+    Ok(output)
+}
+fn track_config(tracks: &[InitTrack]) -> DemuxOutput {
     let mut output = DemuxOutput::default();
 
-    for track in &tracks {
+    for track in tracks {
         match track.kind {
             StreamKind::Avc | StreamKind::Hevc => {
+                output.video_kind = Some(track.kind);
                 if output.vps.is_none() {
                     output.vps = track.vps.clone();
                 }
@@ -690,8 +722,7 @@ fn demux_isobmff_stage(
         }
     }
 
-    parse_media_segment(segment, &tracks, &mut output, check, stage)?;
-    Ok(output)
+    output
 }
 
 fn parse_media_segment(
@@ -879,10 +910,17 @@ fn parse_traf(
                 sample_data_offset = end;
                 continue;
             };
+            if let Some(p) = sample_protection {
+                use crate::{capabilities::InputProtectionScheme, raw_sample::protection::Scheme};
+                output.protection = Some(match p.scheme {
+                    Scheme::Cenc => InputProtectionScheme::Cenc,
+                    Scheme::Cbcs { .. } => InputProtectionScheme::Cbcs,
+                });
+            }
             let raw = raw.as_ref();
             let is_key = is_key_sample(sample.flags, raw, track);
             let data = if matches!(track.kind, StreamKind::Avc | StreamKind::Hevc) {
-                normalize_nals(raw, track)?
+                normalize_nals_checked(raw, track, &mut output.configuration_changed)?
             } else {
                 raw.to_vec()
             };
@@ -1177,7 +1215,11 @@ fn parse_trun(data: &[u8], tfhd: &Tfhd, track: &InitTrack) -> Result<Trun> {
     })
 }
 
+#[cfg(test)]
 fn normalize_nals(data: &[u8], track: &InitTrack) -> Result<Vec<u8>> {
+    normalize_nals_checked(data, track, &mut false)
+}
+fn normalize_nals_checked(data: &[u8], track: &InitTrack, changed: &mut bool) -> Result<Vec<u8>> {
     if !matches!(track.length_size, 1 | 2 | 4) {
         return Err(Error::unsupported("unsupported NAL length prefix width"));
     }
@@ -1212,6 +1254,7 @@ fn normalize_nals(data: &[u8], track: &InitTrack) -> Result<Vec<u8>> {
             StreamKind::Aac => None,
         };
         if expected.is_some_and(|parameter| parameter != nal) {
+            *changed = true;
             return Err(Error::unsupported("in-band codec parameter set changes"));
         }
         output.extend_from_slice(&(length as u32).to_be_bytes());

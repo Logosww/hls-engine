@@ -3,6 +3,11 @@ use super::*;
 pub type EngineResult<T> = std::result::Result<T, EngineError>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename_all = "snake_case")
+)]
 pub enum EngineErrorKind {
     AuthenticationFailed,
     ResumeConflict,

@@ -315,16 +315,17 @@ mod tests {
         let segment = include_bytes!("../tests/fixtures/media/fmp4_avc_nal2_multirun/seg0.m4s");
         let expected = crate::isobmff::demux_isobmff(init, segment).unwrap();
         let mut hook = Pending { seen: 0 };
-        let actual = crate::isobmff::demux_isobmff_with_hook(init, segment, &mut hook, &|| Ok(()))
-            .await
-            .unwrap();
+        let actual =
+            crate::isobmff::demux_isobmff_with_hook(init, segment, &mut hook, &|| Ok(()), false)
+                .await
+                .unwrap();
         assert_eq!(hook.seen, expected.packets.len());
         for (a, b) in actual.packets.iter().zip(expected.packets) {
             assert_eq!(a.data, b.data);
         }
         let ts = include_bytes!("../tests/fixtures/media/ts_avc_regular/seg0.ts");
         let expected = crate::mpeg_ts::demux_ts(ts).unwrap();
-        let actual = crate::mpeg_ts::demux_ts_with_hook(ts, &mut hook, &|| Ok(()))
+        let actual = crate::mpeg_ts::demux_ts_with_hook(ts, &mut hook, &|| Ok(()), false)
             .await
             .unwrap();
         assert_eq!(actual.packets.len(), expected.packets.len());
@@ -367,7 +368,7 @@ mod tests {
         let original = include_bytes!("../tests/fixtures/media/fmp4_avc_nal2_multirun/seg0.m4s");
         let mut hook = Capture(HashMap::new());
         let expected =
-            crate::isobmff::demux_isobmff_with_hook(init, original, &mut hook, &|| Ok(()))
+            crate::isobmff::demux_isobmff_with_hook(init, original, &mut hook, &|| Ok(()), false)
                 .await
                 .unwrap();
         assert!(!hook.0.is_empty());
@@ -378,7 +379,7 @@ mod tests {
         }
         assert!(crate::isobmff::demux_isobmff(init, &protected).is_err());
         let restored =
-            crate::isobmff::demux_isobmff_with_hook(init, &protected, &mut hook, &|| Ok(()))
+            crate::isobmff::demux_isobmff_with_hook(init, &protected, &mut hook, &|| Ok(()), false)
                 .await
                 .unwrap();
         for (before, after) in expected.packets.iter().zip(&restored.packets) {

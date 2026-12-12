@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_COMPRESSED_BYTES = 1024 * 1024
-PUBLIC_EXAMPLES = {'engine_demo', 'continuous_demo', 'continuous_wasm', 'multitrack_demo', 'multitrack_wasm'}
+PUBLIC_EXAMPLES = {'engine_demo', 'probe_demo', 'continuous_demo', 'continuous_wasm', 'multitrack_demo', 'multitrack_wasm'}
 # Both include_bytes! and runtime file reads in the library's unit tests matter.
 # Engine examples embed small TS/video and fMP4/audio inputs.
 PUBLIC_FIXTURES = {
@@ -27,7 +27,7 @@ PUBLIC_FIXTURES = {
     'sample_crypto/fmp4_hevc_clear/init.mp4', 'sample_crypto/fmp4_hevc_clear/seg1.m4s',
 }
 REQUIRED = {
-    'src/engine.rs', 'src/state_codec.rs', 'docs/engine.md',
+    'src/engine.rs', 'src/state_codec.rs', 'docs/engine.md', 'docs/probe.md',
     'docs/README.md', 'docs/support.md', 'docs/runtime-tests.md',
     'docs/migration-1.1.md',
 } | {f'examples/{name}.rs' for name in PUBLIC_EXAMPLES} | {
@@ -110,6 +110,7 @@ def main():
         run('cargo', 'test', '--offline', '--locked', '--features', 'serde,experimental-gcm',
             '--doc', '--target-dir', str(target), cwd=crate)
         run('cargo', 'run', '--offline', '--locked', '--example', 'engine_demo', '--target-dir', str(target), cwd=crate)
+        run('cargo', 'run', '--offline', '--locked', '--features', 'serde', '--example', 'probe_demo', '--target-dir', str(target), cwd=crate)
         bindings = Path(temporary) / 'bindings'
         run('cargo', 'build', '--offline', '--locked', '--no-default-features', '--features', 'serde',
             '--target', 'wasm32-unknown-unknown', '--example', 'continuous_wasm', '--target-dir', str(target), cwd=crate)

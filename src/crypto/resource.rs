@@ -17,6 +17,11 @@ use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename_all = "snake_case")
+)]
 pub enum ResourceErrorKind {
     InvalidOptions,
     InvalidIndex,
@@ -459,7 +464,17 @@ impl Drop for SourceLease {
         }
     }
 }
+// Serial, single-resource accounting at the transport boundary. MAP cache hits
+// never enter download(), and delivery precedes decryption and validation.
+#[derive(Default)]
+pub(crate) struct ReadMeter {
+    pub remaining: u64,
+    pub attempted: bool,
+    pub delivered: u64,
+    pub limited: bool,
+}
 pub struct ResourceSession {
+    pub(crate) meter: Option<Mutex<ReadMeter>>,
     provenance: Arc<()>,
     keys: KeySession,
     options: ResourceOptions,
@@ -472,6 +487,7 @@ impl ResourceSession {
         options.validate()?;
         keys.enable_gcm(options.experimental_gcm());
         Ok(Self {
+            meter: None,
             provenance: Arc::new(()),
             keys,
             options,
@@ -591,9 +607,20 @@ impl ResourceSession {
             self.check()?;
             let reserved = self.options.request_size(request)?;
             let range = request.resource.range().map(|r| r.byte_range());
+            let mut limit = reserved;
+            if let Some(meter) = &self.meter {
+                let mut meter = meter.lock().unwrap();
+                if range.is_some() && reserved > meter.remaining {
+                    meter.limited = true;
+                    return Err(ResourceError::new(ResourceErrorKind::BudgetExceeded));
+                }
+                limit = reserved.min(meter.remaining);
+                meter.attempted = true;
+            }
             let options = SourceSessionOptions {
                 demand_driven: true,
-                max_resource_bytes: Some(reserved),
+                probe_limit: limit < reserved,
+                max_resource_bytes: Some(limit),
             };
             let isolated = source.create_session_with_options(&options);
             let lease = SourceLease {
@@ -604,16 +631,25 @@ impl ResourceSession {
                 biased;
                 _ = self.cancel.cancelled() => return Err(ResourceError::new(ResourceErrorKind::Cancelled)),
                 data = lease.source.read_bytes(request.resource.location().location(), range.as_ref()) => data,
-            }.map_err(|e| ResourceError::from_cause(
-                if crate::source::is_resource_limit(&e) { ResourceErrorKind::ResourceTooLarge }
-                else { ResourceErrorKind::Read }, e))?;
+            }.map_err(|e| {
+                if let Some(meter) = &self.meter && limit < reserved
+                    && crate::source::exceeded_limit(&e) == Some(limit) {
+                    meter.lock().unwrap().limited = true;
+                }
+                ResourceError::from_cause(
+                    if crate::source::is_resource_limit(&e) { ResourceErrorKind::ResourceTooLarge }
+                    else { ResourceErrorKind::Read }, e)
+            })?;
             let bytes = Zeroizing::new(data);
             self.check()?;
-            if bytes.len() as u64 > reserved {
+            if bytes.len() as u64 > limit {
                 return Err(ResourceError::new(ResourceErrorKind::ResourceTooLarge));
             }
             if range.is_some_and(|r| bytes.len() as u64 != r.length) {
                 return Err(ResourceError::new(ResourceErrorKind::InvalidRange));
+            }
+            if let Some(meter) = &self.meter {
+                meter.lock().unwrap().delivered = bytes.len() as u64;
             }
             Ok(bytes)
         }.await;

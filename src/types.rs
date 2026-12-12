@@ -1,5 +1,10 @@
 /// The kind of an output MP4 track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename_all = "snake_case")
+)]
 pub enum TrackType {
     Video,
     Audio,
@@ -83,6 +88,10 @@ pub(crate) struct EncodedPacket {
 /// Unified demux output shared by the MPEG-TS and ISOBMFF demuxers.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DemuxOutput {
+    // Transient input evidence. These fields are not part of recovery state.
+    pub configuration_changed: bool,
+    pub video_kind: Option<StreamKind>,
+    pub protection: Option<crate::capabilities::InputProtectionScheme>,
     pub resource_digest: Option<[u8; 32]>,
     pub map_digest: Option<[u8; 32]>,
     pub packed_anchor: Option<u64>,
@@ -152,6 +161,9 @@ impl crate::state_codec::StateCodec for DemuxOutput {
     fn get(r: &mut crate::state_codec::Reader<'_>) -> crate::state_codec::DecodeResult<Self> {
         use crate::state_codec::StateCodec;
         Ok(Self {
+            configuration_changed: false,
+            video_kind: None,
+            protection: None,
             resource_digest: StateCodec::get(r)?,
             map_digest: StateCodec::get(r)?,
             packets: vec![],

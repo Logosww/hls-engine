@@ -27,6 +27,14 @@ Disable `default-source` with `default-features = false` to provide your own
 | `serde`                    | Lossless playlist, report and checkpoint serialization                        |
 | `experimental-gcm`         | Fixed HLS draft-22 AES-256-GCM resource profile; runtime opt-in also required |
 
+## Inspect selected media
+
+The 1.5.0 candidate also provides a [bounded media probe](docs/probe.md).
+Call `probe(ProbeRequest::new(input, snapshot)).await` to inspect actual
+media before creating an output. Unverified inputs remain visible, including
+external audio skipped by a shared budget. Run the offline bridge example
+with `cargo run --locked --features serde --example probe_demo`.
+
 ## Start a session
 
 1. Parse each selected media playlist into a `PlaylistSnapshot` with a stable `InputId`.

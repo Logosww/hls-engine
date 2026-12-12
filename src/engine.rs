@@ -480,6 +480,9 @@ fn check_media_config(previous: &mut Option<DemuxOutput>, current: &DemuxOutput)
         }
     } else {
         *previous = Some(DemuxOutput {
+            configuration_changed: false,
+            video_kind: current.video_kind,
+            protection: None,
             resource_digest: None,
             map_digest: None,
             packed_anchor: None,

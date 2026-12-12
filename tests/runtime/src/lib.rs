@@ -6,6 +6,7 @@ pub mod engine_gcm;
 pub mod keys;
 pub mod multitrack;
 pub mod playlist;
+pub mod probe;
 pub mod resources;
 pub mod samples;
 pub mod subtitles;
@@ -17,6 +18,7 @@ pub fn native_report() -> serde_json::Value {
     }
     serde_json::json!({
         "playlist": json(playlist::fixture()),
+        "probe": json(probe::native_suite()),
         "aac": json(aac::native_suite()),
         "engine_gcm": json(engine_gcm::native_suite()),
         "keys": json(keys::native_suite()),

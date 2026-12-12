@@ -25,29 +25,38 @@ struct PesHeader {
     payload_start: usize,
 }
 
-pub(crate) fn demux_ts_checked(data: &[u8], check: &dyn Fn() -> Result<()>) -> Result<DemuxOutput> {
-    demux_ts_stage(data, &mut RawStage::Clear, check, false)
+pub(crate) fn demux_ts_checked(
+    data: &[u8],
+    check: &dyn Fn() -> Result<()>,
+    probe: bool,
+) -> Result<DemuxOutput> {
+    demux_ts_stage(data, &mut RawStage::Clear, check, false, probe)
 }
 #[cfg(test)]
 pub(crate) fn demux_ts(data: &[u8]) -> Result<DemuxOutput> {
-    demux_ts_stage(data, &mut RawStage::Clear, &|| Ok(()), false)
+    demux_ts_stage(data, &mut RawStage::Clear, &|| Ok(()), false, false)
 }
 pub(crate) async fn demux_ts_with_hook(
     data: &[u8],
     hook: &mut dyn RawSampleHook,
     check: &crate::raw_sample::SampleCheck<'_>,
+    probe: bool,
 ) -> Result<DemuxOutput> {
     let mut stage = RawStage::collect(hook);
-    demux_ts_stage(data, &mut stage, check, hook.sample_aes_ts())?;
+    let first = demux_ts_stage(data, &mut stage, check, hook.sample_aes_ts(), probe)?;
+    if first.configuration_changed {
+        return Ok(first);
+    }
     let mut stage = stage.resolve(hook, check).await?;
     hook.resolved();
-    demux_ts_stage(data, &mut stage, check, hook.sample_aes_ts())
+    demux_ts_stage(data, &mut stage, check, hook.sample_aes_ts(), probe)
 }
 fn demux_ts_stage(
     data: &[u8],
     stage: &mut RawStage,
     check: &dyn Fn() -> Result<()>,
     sample_aes: bool,
+    probe: bool,
 ) -> Result<DemuxOutput> {
     if data.len() < TS_PACKET_SIZE || data[0] != 0x47 {
         return Err(Error::invalid(
@@ -104,8 +113,17 @@ fn demux_ts_stage(
         if Some(pid) == pmt_pid {
             if payload_unit_start {
                 let parsed = parse_pmt(payload, sample_aes)?;
+                if probe && !streams.is_empty() && parsed != streams {
+                    result.configuration_changed = true;
+                    return Ok(result);
+                }
                 streams = parsed;
                 validate_streams(&streams)?;
+                result.video_kind = streams
+                    .values()
+                    .copied()
+                    .find(|k| *k != StreamKind::Aac)
+                    .or(result.video_kind);
                 result.saw_video |= streams
                     .values()
                     .any(|kind| matches!(kind, StreamKind::Avc | StreamKind::Hevc));
@@ -146,7 +164,10 @@ fn demux_ts_stage(
                 }
             } else {
                 if let Some(accumulator) = accumulators.remove(&pid) {
-                    flush_pes(accumulator, &mut result, stage)?;
+                    flush_pes(accumulator, &mut result, stage, probe)?;
+                    if result.configuration_changed {
+                        return Ok(result);
+                    }
                 }
                 accumulators.insert(
                     pid,
@@ -164,10 +185,13 @@ fn demux_ts_stage(
     }
 
     for accumulator in accumulators.into_values() {
-        flush_pes(accumulator, &mut result, stage)?;
+        flush_pes(accumulator, &mut result, stage, probe)?;
+        if result.configuration_changed {
+            return Ok(result);
+        }
     }
 
-    if !result.saw_video && !result.saw_audio {
+    if !probe && !result.saw_video && !result.saw_audio {
         return Err(Error::unsupported(
             "MPEG-TS contains no supported media track",
         ));
@@ -204,7 +228,9 @@ fn parse_pat(payload: &[u8]) -> Result<u16> {
         return Err(Error::bitstream("expected PAT table_id 0x00"));
     }
     let section_length = section_length(section)?;
-    let end = 3 + section_length - 4;
+    let end = section_length
+        .checked_sub(1)
+        .ok_or_else(|| Error::bitstream("invalid PSI section length"))?;
     if section.len() < end || end < 8 {
         return Err(Error::bitstream("truncated PAT section"));
     }
@@ -236,7 +262,9 @@ fn parse_pmt(payload: &[u8], sample_aes: bool) -> Result<HashMap<u16, StreamKind
         return Err(Error::bitstream("expected PMT table_id 0x02"));
     }
     let section_length = section_length(section)?;
-    let end = 3 + section_length - 4;
+    let end = section_length
+        .checked_sub(1)
+        .ok_or_else(|| Error::bitstream("invalid PSI section length"))?;
     if section.len() < end || end < 12 {
         return Err(Error::bitstream("truncated PMT section"));
     }
@@ -372,6 +400,7 @@ fn flush_pes(
     accumulator: PesAccumulator,
     result: &mut DemuxOutput,
     stage: &mut RawStage,
+    probe: bool,
 ) -> Result<()> {
     let header = parse_pes_header(&accumulator.data)?;
     let payload = &accumulator.data[header.payload_start..];
@@ -396,8 +425,14 @@ fn flush_pes(
     } else {
         payload
     };
-    if !matches!(accumulator.kind, StreamKind::Aac) {
-        validate_video_parameters(payload, accumulator.kind, result)?;
+    if !matches!(accumulator.kind, StreamKind::Aac)
+        && let Err(change) = validate_video_parameters(payload, accumulator.kind, result)
+    {
+        if !probe {
+            return Err(change);
+        }
+        result.configuration_changed = true;
+        return Ok(());
     }
     match accumulator.kind {
         StreamKind::Avc => {
@@ -482,6 +517,10 @@ fn flush_pes(
                 } else if result.sample_rate != Some(header_adts.sample_rate)
                     || result.channel_count != Some(header_adts.channel_config)
                 {
+                    if probe {
+                        result.configuration_changed = true;
+                        return Ok(());
+                    }
                     return Err(Error::unsupported(
                         "AAC stream parameter changes are out of Phase 1 scope",
                     ));

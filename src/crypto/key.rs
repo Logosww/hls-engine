@@ -73,6 +73,11 @@ impl fmt::Debug for SecretKey {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename_all = "snake_case")
+)]
 pub enum ProviderFailureKind {
     Authorization,
     Transport,
@@ -104,6 +109,11 @@ impl fmt::Debug for ProviderFailure {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename_all = "snake_case")
+)]
 pub enum KeyErrorKind {
     ResumeConflict,
     Cancelled,

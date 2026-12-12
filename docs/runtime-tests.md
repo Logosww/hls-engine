@@ -33,7 +33,7 @@ Package verification runs `cargo publish --dry-run`, enforces a 1 MiB compressed
 archive limit and a fixture allowlist, validates documentation links, and builds
 all extracted public native examples. It runs extracted unit tests with and
 without the default source and with serde/GCM, plus documentation tests, the
-Engine demo and two actual Node WASM examples. WASM host-input corpora are read
+Engine and Probe demos and two actual Node WASM examples. WASM host-input corpora are read
 from Git by the Node harness; the Rust library and adapters compile entirely
 from the extracted package. The Engine examples accept host-supplied inputs.
 
@@ -52,3 +52,33 @@ CI runs independently on pushes to main and pull requests. The publish workflow
 verifies package name/version, tag identity and a clean checkout, then obtains
 the crates.io credential and publishes. Tag publication does not rerun the CI
 matrix or a duplicate test suite.
+
+## Standalone Probe verification
+
+The [integration guide](probe.md) contains the logical read and byte baselines.
+Run the following checks from the Git checkout.
+
+```sh
+cargo test --locked --all-features --test probe --test http_policy
+cargo test --locked --no-default-features --test probe
+python3 scripts/verify_runtime.py --browser
+```
+
+| Contract | Assertions |
+| --- | --- |
+| P01 | Invalid bindings, duplicate IDs, invalid budgets and pre-cancellation make zero Source and provider calls. |
+| P02–P04 | The shared corpus checks TS codec evidence despite a misleading suffix, 64 KiB exact fit, known range rejection and a capped unknown-length read. |
+| P05 | A configuration-only PES can be completed in the same epoch. Discontinuities and conflicting parameters stop the input. Reused MAPs count once. |
+| P06–P07 | Mixed and audio-only media, excluded embedded audio, untouched external audio, round-robin ordering, open snapshots and GAP scanning have separate assertions. |
+| P08 | AES-128 ciphertext accounting, frozen MAP keys, encrypted ranges, provider denial, sample protection and both GCM switches are covered. |
+| P09 | Unsupported PMT, missing evidence, malformed resources, incorrect ranges, transport failure and hard caps have distinct outcomes. |
+| P10 | Pending Source and key futures are cancelled or dropped while another operation shares the host. Lease stops and provider aborts are counted. |
+| P11 | Direct download and download after successful and failed probes have identical normalized MP4 bytes, event counts and input totals. Initial session counters and peaks stay zero. |
+| P12 | The bridge compares complete serialized reports and a redacted read failure, including positions above the JavaScript safe integer range. |
+
+The runtime harness compares 11 reports and one error under
+`report.probe` in `target/runtime/node-evidence.json` and
+`target/runtime/browser-evidence.json`. The native HTTP test varies retries
+against a loopback server. Only the logical read appears in the report.
+Host UI opt-in, request policy and end-to-end deadlines require separate
+integration in the consuming application.

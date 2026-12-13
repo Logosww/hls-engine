@@ -227,6 +227,9 @@ impl SessionCore {
                         ..fail(kind)
                     }
                 })?;
+                if self.portable_revision.is_some() && data.packed_anchor.is_some() {
+                    return Err(fail(EngineErrorKind::UnsupportedPlaylist));
+                }
                 if self.resources.recovery_enabled() {
                     data.resource_digest = Some(crate::resume::digest(bytes.bytes()));
                     data.map_digest = map.as_ref().map(|m| crate::resume::digest(m.bytes()));
@@ -1499,7 +1502,6 @@ state_struct!(TrackKey { input, kind });
 
 // Only metadata and hashes enter the archive; replay supplies every packet byte.
 impl Engine {
-    #[cfg(not(target_arch = "wasm32"))]
     fn resources_for_checkpoint(&self, session: &SessionCore) -> EngineResult<Vec<u8>> {
         if session.shared.inner.lock().unwrap().state == EngineState::Finalizing {
             return Ok(vec![0; 8]);
@@ -1509,7 +1511,6 @@ impl Engine {
             .save_recovery_keys()
             .map_err(resource_error)
     }
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn save(&self, session: &SessionCore) -> EngineResult<Vec<u8>> {
         let mut out = Vec::new();
         self.resources_for_checkpoint(session)?.put(&mut out);
@@ -1617,6 +1618,7 @@ impl Engine {
             return Err(fail(EngineErrorKind::BudgetExceeded));
         }
         let terminal = session.recovery.as_ref().is_some_and(|c| c.finalizing);
+        let portable = session.portable_revision.is_some();
         let mut r = Reader(bytes);
         let keys: Vec<u8> = StateCodec::get(&mut r).map_err(|_| bad())?;
         if !terminal {
@@ -1702,6 +1704,8 @@ impl Engine {
         };
         let mut staged = vec![SessionBytes::default(); count];
         let mut pending_slots = vec![vec![]; count];
+        let mut remaining_samples = session.options.limits.samples;
+        let mut remaining_bytes = session.options.limits.sample_bytes;
         let mut collapsed_intervals = vec![Vec::new(); count];
         for (input, slots) in pending_slots.iter_mut().enumerate() {
             let mut lane = (|| -> DecodeResult<Lane> {
@@ -1728,7 +1732,7 @@ impl Engine {
             })()
             .map_err(|_| bad())?;
             let n = usize::get(&mut r).map_err(|_| bad())?;
-            if n > session.options.limits.descriptors {
+            if (portable && terminal && n != 0) || n > session.options.limits.descriptors {
                 return Err(bad());
             }
             let mut collapsed = zero();
@@ -1749,6 +1753,14 @@ impl Engine {
                 })()
                 .map_err(|_| bad())?;
                 let samples = usize::get(&mut r).map_err(|_| bad())?;
+                if portable {
+                    if batch.changed || batch.descriptor.gap() || samples == 0 {
+                        return Err(bad());
+                    }
+                    remaining_samples = remaining_samples
+                        .checked_sub(samples)
+                        .ok_or_else(|| fail(EngineErrorKind::BudgetExceeded))?;
+                }
                 if samples > session.options.limits.samples {
                     return Err(bad());
                 }
@@ -1762,7 +1774,16 @@ impl Engine {
                             &batch.descriptor,
                             LoadMode::Replay(&mut staged[input]),
                         )
-                        .await?;
+                        .await
+                        .map_err(|mut e| {
+                            if portable
+                                && e.resource_error()
+                                    .is_some_and(|r| r.kind() == ResourceErrorKind::Read)
+                            {
+                                e.kind = EngineErrorKind::ReplayRequired;
+                            }
+                            e
+                        })?;
                     batch.raw_len = len;
                     data
                 };
@@ -1820,6 +1841,14 @@ impl Engine {
                         })
                     })()
                     .map_err(|_| bad())?;
+                    if portable {
+                        if packet.timing.is_none() {
+                            return Err(bad());
+                        }
+                        remaining_bytes = remaining_bytes
+                            .checked_sub(packet.data.len())
+                            .ok_or_else(|| fail(EngineErrorKind::BudgetExceeded))?;
+                    }
                     if packet.timing.is_some_and(|t| t.timescale == 0) {
                         return Err(bad());
                     }
@@ -1909,6 +1938,21 @@ impl Engine {
             let ended = bool::get(&mut r).map_err(|_| bad())?;
             let required: Vec<(SegmentSlot, [u8; 32], crate::playlist::PlaylistDuration)> =
                 StateCodec::get(&mut r).map_err(|_| bad())?;
+            if portable
+                && (!ended
+                    || restart.is_some()
+                    || generation.is_none()
+                    || last.is_none()
+                    || progress.accepted != progress.discovered
+                    || progress.committed.checked_add(slots.len() as u64)
+                        != Some(progress.downloaded)
+                    || progress.decrypted != progress.downloaded
+                    || progress.downloaded.checked_add(required.len() as u64)
+                        != Some(progress.accepted)
+                    || (terminal && (!required.is_empty() || reason.is_none())))
+            {
+                return Err(bad());
+            }
             let mut evicted = Vec::new();
             for (slot, digest, duration) in &required {
                 let (descriptor, synthesized) = find(slot, *digest, *duration)?;
@@ -1925,6 +1969,9 @@ impl Engine {
                 return Err(fail(EngineErrorKind::ResumeConflict));
             }
             if lane.id != progress.input || lane.generation != generation {
+                return Err(fail(EngineErrorKind::ResumeConflict));
+            }
+            if portable && !terminal && lane.last != last {
                 return Err(fail(EngineErrorKind::ResumeConflict));
             }
             let newly_accepted = lane
@@ -1991,7 +2038,9 @@ impl Engine {
             return Err(bad());
         }
         engine.budget(session)?;
-        if engine.bytes != 0 {
+        // A portable initialization checkpoint has bytes but no presentation yet.
+        let init_only = portable && engine.segments == 0 && !terminal;
+        if engine.bytes != 0 && !init_only {
             let _ = engine.report(session)?;
         }
         Ok((engine, staged))

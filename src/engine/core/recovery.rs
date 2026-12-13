@@ -3,11 +3,11 @@ use super::*;
 use crate::state_codec::{Reader, StateCodec};
 
 pub const ENGINE_CHECKPOINT_SCHEMA_VERSION: u32 = 4;
-const MAX_CHECKPOINT_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_CHECKPOINT_BYTES: usize = 64 * 1024 * 1024;
 
 /// A versioned snapshot of a durable file prefix. Contains no keys, URLs or samples.
 /// Use `to_bytes`/`from_bytes` for lossless transport without the serde feature.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct EngineCheckpoint {
     pub(super) aac_repair: bool,
     pub(super) configuration: [u8; 32],
@@ -305,7 +305,7 @@ impl RecoveryOptions {
 }
 
 // Schema 3 extends the frozen schema-2 envelope; media-only sessions still emit 2.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct SidecarCheckpoint {
     pub configuration: [u8; 32],
     // Output-major, then configured input order. No paths, text or keys.

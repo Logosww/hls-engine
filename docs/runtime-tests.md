@@ -111,7 +111,7 @@ revision numbers, buffer peaks and read order across platforms under
 | S09 | Update from a commit callback, paused VOD, Live and EVENT restrictions. A blocked AsyncWrite and the JS recorder’s pending write exercise backpressure. | Native and WASM |
 | S10 | Two threads race cloned handles while another session and Probe run. The single-threaded WASM suite shares updates via clones and callbacks. | Thread contention is Native only |
 | S11 | Stop, cancel, completion, failure and writer drop retain a closed snapshot. A native race also reenters the handle from Source destructors. | Native and WASM |
-| S12 | Change initial limits at restore, shrink and expand during continuation, preserve the verified prefix, discard an uncommitted tail and count pending TS replay outside the window. | Native file recovery only |
+| S12 | Change initial limits at restore, shrink and expand during continuation, preserve the verified prefix, discard an uncommitted tail and count pending TS replay outside the window. | Native file recovery and portable R12 |
 
 For S05 the tests hold every Source read pending. A counting waker checks
 that an increase signals the writer, repeated targets stay quiet and multiple
@@ -123,3 +123,54 @@ timer, Source completion or manual poll supplying the wake.
 The [benchmarks](benchmarks.md#expansion-during-a-pending-read) compare
 slow-head latency, pending-poll cost, throughput and extra media reads. HTTP retry and rate-limit decisions remain
 host integration tests.
+
+## Portable recovery verification
+
+Run these from the repository root with wasm-bindgen CLI 0.2.100, Node and
+ffprobe. The portable examples run without serde. The all-features test adds
+the JSON round trip. The release run includes the large sparse test.
+
+```sh
+cargo test --locked --all-features --test portable_recovery
+cargo test --locked --release --no-default-features --test portable_recovery -- --include-ignored --nocapture
+cargo run --locked --no-default-features --example portable_demo
+target/debug/examples/portable_demo --digests > target/portable-native.txt
+cargo build --locked --no-default-features --target wasm32-unknown-unknown --example portable_wasm
+wasm-bindgen --target web --out-dir target/portable-example target/wasm32-unknown-unknown/debug/examples/portable_wasm.wasm
+HLS_PORTABLE_FFPROBE=1 node scripts/test_portable_wasm.mjs target/portable-example/portable_wasm.js target/portable-native.txt
+```
+
+| Cases | Evidence |
+| --- | --- |
+| R01, R11 | Native and WASM compare complete bytes against uninterrupted muxing. The Node harness also compares SHA-256 against the Native demo. The Rust suite checks track timescales, durations, sample counts, unique init and sequence continuity, secret exclusion and separate archive formats. File tests retain the historical fixtures. |
+| R02, R03, R06 | Inject failures before creation, during short appends, around media barriers and atomic commits, after a lost acknowledgement and after truncation. Reopen a new session for each retry. Check exact 8 MiB versus 10 MiB recovery. |
+| R04, R05 | Check both records before and after read-only rejection for short or altered data, checksum, sequence, stale lease, wrong backend, missing snapshots or bytes, changed content and same-key version changes. |
+| R07 | Interrupt before and after sealing and Completed commit. Retry twice offline, reject extra bytes, damage and truncation. |
+| R08 | Drop or cancel a pending Native write. In Node revoke a lease and release a pending Promise after its successor finishes. Check that both records stay unchanged. |
+| R09 | Stream a synthetic sparse prefix across 4 GiB. Reject imprecise capabilities, numeric or overflowing JS lengths and detect a one-byte status change above 2^53. |
+| R10, R12 | Refuse unsupported options, ordinary resume and insufficient durability. Resize during serial verification and again from a commit callback. Check session-local bytes, ordered events, retained prefix and output equivalence. |
+
+For the Native video run, the host recorded this acknowledgement-loss sequence.
+Revision 3 persisted before interruption. The next append starts at byte 63983.
+
+```text
+persist r2 @63983
+commit r2 @63983
+committed r3 @63983
+inspect r3 @0
+read r3 @0
+inspect r3 @0
+append r3 @63983
+appended r3 @136157
+persist r3 @136157
+commit r3 @136157
+committed r4 @136157
+```
+
+The 2026-12-13 Apple Silicon run produced identical Native and Node WASM
+digests for all six profiles. ffprobe counted 180 video packets and 283
+AAC packets in both the clear and AES-128 external-audio runs. Both outputs
+were 280258 bytes with SHA-256
+`9855d8011322641a65e1bbbfac2cf36cc51f3d05694cf1d9a50377139225811f`.
+These hosts use memory and simulate failure. Real browser storage and
+export behavior remain application integration tests.

@@ -34,7 +34,27 @@ pub trait EngineFileProvider {
         request: EngineOutputRequest,
     ) -> Pin<Box<dyn Future<Output = EngineResult<std::path::PathBuf>> + 'a>>;
 }
+// Recovery stores acknowledge whole boundaries asynchronously and never
+// implement AsyncWrite. Keep borrowed writer ownership and flush semantics here.
+trait BoundaryWriter {
+    async fn append_boundary(&mut self, session: &SessionCore, bytes: &[u8]) -> EngineResult<()>;
+    async fn flush_boundary(&mut self) -> EngineResult<()>;
+}
+impl<W: AsyncWrite + Unpin> BoundaryWriter for W {
+    async fn append_boundary(&mut self, _: &SessionCore, bytes: &[u8]) -> EngineResult<()> {
+        self.write_all(bytes)
+            .await
+            .map_err(|e| output_error(e.into()))?;
+        self.flush_boundary().await
+    }
+    async fn flush_boundary(&mut self) -> EngineResult<()> {
+        self.flush().await.map_err(|e| output_error(e.into()))
+    }
+}
 trait Target {
+    fn portable(&self) -> bool {
+        false
+    }
     fn prefix_bytes(&self) -> u64 {
         0
     }
@@ -58,7 +78,7 @@ trait Target {
     ) -> Pin<Box<dyn Future<Output = EngineResult<()>> + 'a>> {
         Box::pin(async { Ok(()) })
     }
-    type Writer: AsyncWrite + Unpin;
+    type Writer: BoundaryWriter;
     fn acquire<'a>(
         &'a mut self,
         request: EngineOutputRequest,
@@ -150,17 +170,9 @@ impl SessionCore {
             .map(|report| (target.result.take().unwrap_or_default(), report));
         self.finish(result)
     }
-    async fn write<W: AsyncWrite + Unpin>(&self, writer: &mut W, bytes: &[u8]) -> EngineResult<()> {
+    async fn write<W: BoundaryWriter>(&self, writer: &mut W, bytes: &[u8]) -> EngineResult<()> {
         self.blocked(true);
-        let result = self
-            .wait(async {
-                writer
-                    .write_all(bytes)
-                    .await
-                    .map_err(|e| output_error(e.into()))?;
-                writer.flush().await.map_err(|e| output_error(e.into()))
-            })
-            .await;
+        let result = self.wait(writer.append_boundary(self, bytes)).await;
         self.blocked(false);
         result
     }
@@ -183,8 +195,7 @@ impl SessionCore {
         writer: &mut T::Writer,
         engine: &mut Engine,
     ) -> EngineResult<()> {
-        self.wait(async { writer.flush().await.map_err(|e| output_error(e.into())) })
-            .await?;
+        self.wait(writer.flush_boundary()).await?;
         let mut report = engine.output_report();
         self.wait(target.finish(writer, &mut report, true)).await?;
         engine.bytes = engine
@@ -230,7 +241,7 @@ impl SessionCore {
         };
         let (mut engine, staged) = match prepared {
             Ok(engine) => engine,
-            Err(error) if error.kind() == EngineErrorKind::EmptyInput => {
+            Err(error) if error.kind() == EngineErrorKind::EmptyInput && !target.portable() => {
                 let reason = {
                     let state = self.shared.inner.lock().unwrap();
                     if state.lanes.iter().any(|l| l.progress.accepted > 0) {
@@ -319,6 +330,16 @@ impl SessionCore {
                 .map_err(output_error)?;
             self.write(&mut writer, &header).await?;
             self.account_write(&mut engine, header.len(), target.prefix_bytes())?;
+            if target.portable() {
+                self.wait(target.checkpoint(
+                    &mut writer,
+                    self,
+                    &engine,
+                    mux.next_sequence(),
+                    false,
+                ))
+                .await?;
+            }
             mux
         };
         let terminal = self.recovery.as_ref().is_some_and(|c| c.finalizing);
@@ -396,8 +417,7 @@ impl SessionCore {
                 // Finish the old output only after acquisition of the new lease.
                 let previous_bytes = previous.media.bytes_written;
                 let mut old = previous;
-                self.wait(async { writer.flush().await.map_err(|e| output_error(e.into())) })
-                    .await?;
+                self.wait(writer.flush_boundary()).await?;
                 self.wait(target.finish(&mut writer, &mut old, false))
                     .await?;
                 engine.bytes = engine
@@ -468,8 +488,10 @@ impl SessionCore {
         self.commit_subtitles().await?;
         self.finish_subtitle_sink().await?;
         self.state(EngineState::Finalizing)?;
-        self.wait(target.checkpoint(&mut writer, self, &engine, mux.next_sequence(), false))
-            .await?;
+        if !(terminal && target.portable()) {
+            self.wait(target.checkpoint(&mut writer, self, &engine, mux.next_sequence(), false))
+                .await?;
+        }
         // Validate fallible timeline arithmetic before a native publication boundary.
         let _ = engine.report(self)?;
         self.complete_output(target, &mut writer, &mut engine)
@@ -793,3 +815,6 @@ mod native {
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "recovery_output.rs"]
 mod recovery_output;
+
+#[path = "portable_output.rs"]
+mod portable_output;

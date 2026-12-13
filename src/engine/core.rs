@@ -23,7 +23,9 @@ pub use multitrack::*;
 pub use sidecar::*;
 pub use subtitles::*;
 mod output;
+mod portable;
 mod recovery;
+pub use portable::*;
 pub use recovery::*;
 #[cfg(feature = "serde")]
 mod wire;
@@ -40,6 +42,7 @@ pub(crate) struct SessionCore {
     #[cfg(not(target_arch = "wasm32"))]
     recoverable_subtitles: Option<Arc<dyn RecoverableSubtitleSink>>,
     recovery: Option<EngineCheckpoint>,
+    portable_revision: Option<u64>,
     keep_embedded: bool,
     multi: Option<Arc<std::sync::Mutex<multitrack::MultiState>>>,
     shared: Arc<Shared>,
@@ -75,6 +78,7 @@ impl SessionCore {
                     .map(|i| LaneState::new(i.id.clone()))
                     .collect(),
                 global_history: false,
+                portable: false,
                 state: EngineState::Preparing,
                 reason: None,
                 paused: false,
@@ -114,6 +118,7 @@ impl SessionCore {
         Ok(Self {
             subtitle_sink: None,
             recovery: None,
+            portable_revision: None,
             #[cfg(not(target_arch = "wasm32"))]
             recoverable_subtitles: None,
             keep_embedded,
@@ -252,6 +257,7 @@ impl Drop for SessionCore {
 pub(super) fn fail(kind: EngineErrorKind) -> EngineError {
     EngineError {
         kind,
+        store: None,
         slot: None,
         resource: None,
         sample: None,

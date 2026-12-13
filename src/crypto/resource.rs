@@ -1105,6 +1105,7 @@ crate::state_codec::state_struct!(RecoveryKey {
 });
 #[derive(Default)]
 struct RecoveryKeys {
+    require_versions: bool,
     current: Vec<RecoveryKey>,
     expected: Vec<RecoveryKey>,
 }
@@ -1112,6 +1113,12 @@ impl ResourceSession {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn enable_recovery(&self) {
         *self.recovery.lock().unwrap() = Some(RecoveryKeys::default());
+    }
+    pub(crate) fn enable_portable_recovery(&self) {
+        *self.recovery.lock().unwrap() = Some(RecoveryKeys {
+            require_versions: true,
+            ..Default::default()
+        });
     }
     pub(crate) fn recovery_enabled(&self) -> bool {
         self.recovery.lock().unwrap().is_some()
@@ -1135,6 +1142,9 @@ impl ResourceSession {
                 KeyVersion::Revision(_) => None,
             },
         };
+        if state.require_versions && binding.version.is_none() {
+            return Err(KeyError::new(KeyErrorKind::ResumeConflict));
+        }
         let same = |old: &&RecoveryKey| {
             old.slot == binding.slot && old.map == binding.map && old.kid == binding.kid
         };
@@ -1163,7 +1173,6 @@ impl ResourceSession {
             state.expected.retain(|b| &b.slot != slot);
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn save_recovery_keys(&self) -> ResourceResult<Vec<u8>> {
         use crate::state_codec::StateCodec;
         let state = self.recovery.lock().unwrap();
@@ -1188,7 +1197,9 @@ impl ResourceSession {
         if !reader.0.is_empty() || expected.iter().any(|b| b.version.is_none()) {
             return Err(bad());
         }
-        *self.recovery.lock().unwrap() = Some(RecoveryKeys {
+        let mut recovery = self.recovery.lock().unwrap();
+        *recovery = Some(RecoveryKeys {
+            require_versions: recovery.as_ref().is_some_and(|s| s.require_versions),
             expected,
             current: vec![],
         });

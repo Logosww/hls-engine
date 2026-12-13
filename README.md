@@ -104,6 +104,11 @@ transcoding are outside the supported profile.
 
 ## Recovery and ownership
 
+The 1.6 candidate adds [portable fMP4 recovery](docs/portable-recovery.md)
+for finite VOD on Native and WASM. Supply an exclusive `RecoveryStore` and use
+`write_recoverable_to_store` with `PortableCheckpoint`. Run the interruption
+demo with `cargo run --locked --no-default-features --example portable_demo`.
+
 Native `write_recoverable_to_file` emits `EngineCheckpoint` values through an
 independent fallible callback: schema 2 for media-only output, schema 3 for
 [joint fixed-file subtitle recovery](docs/subtitle-sidecars.md#joint-native-fixed-file-recovery). Persist them atomically. Restoration verifies
@@ -129,7 +134,7 @@ writers.
 
 The [documentation index](docs/README.md) covers Engine sessions, encryption,
 playlists, WASM bridges, memory limits and compatibility APIs.
-The root `Engine*` API is the only execution path. See the [1.1 migration guide](docs/migration-1.1.md). Strict sessions preserve Engine checkpoint schemas 2/3; AAC repair uses schema 4. Schema 1 is unsupported.
+The root `Engine*` API is the only execution path. See the [1.1 migration guide](docs/migration-1.1.md). Strict sessions preserve Engine checkpoint schemas 2/3; AAC repair uses schema 4. Native file schema 1 is unsupported.
 
 ## Development
 

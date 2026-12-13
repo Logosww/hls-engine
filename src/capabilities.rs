@@ -79,6 +79,8 @@ pub enum SourceMode {
 pub enum OutputTarget {
     Mp4Bytes,
     FragmentedWriter,
+    /// Exclusive portable fMP4 with an atomic host checkpoint store.
+    RecoverableFragmentedStore,
     Mp4File,
     FragmentedFile,
     NativeStreamingFile,
@@ -127,6 +129,14 @@ pub enum CapabilityRequirement {
     GcmDraft22Authentication,
     CallerOwnedWriterCompletion,
     NativeCheckpointPersistence,
+    ExclusiveStoreLease,
+    StableStoreIdentity,
+    StoreReadback,
+    StoreTruncation,
+    ExactU64Offsets,
+    MediaPersistence,
+    AtomicCheckpointReplacement,
+    IdempotentSeal,
     ReplayIdentityValidation,
     StableKeyVersion,
 }
@@ -183,7 +193,7 @@ impl InputCapability {
 fn validate_input(
     input: &InputCapability,
     query: &CapabilityQuery,
-    native_recovery: bool,
+    recovery: bool,
 ) -> (Vec<CapabilityDimension>, Vec<CapabilityRequirement>) {
     use CapabilityDimension as D;
     use CapabilityRequirement as R;
@@ -286,7 +296,7 @@ fn validate_input(
     if query.output == OutputTarget::FragmentedWriter {
         requirements.push(R::CallerOwnedWriterCompletion);
     }
-    if query.resume && !native_recovery {
+    if query.resume && !recovery {
         reject(D::Resume);
     }
     if query.output == OutputTarget::Mp4Bytes && query.capacity.is_none_or(|n| n == 0) {
@@ -482,11 +492,56 @@ pub fn query_capability(query: &CapabilityQuery) -> CapabilityDecision {
                 | OutputTarget::Mp4File
                 | OutputTarget::NativeStreamingFile
         );
-    if native_recovery {
+    let portable = query.output == OutputTarget::RecoverableFragmentedStore;
+    if portable {
+        use CapabilityRequirement as R;
         result.requirements.extend([
-            CapabilityRequirement::NativeCheckpointPersistence,
-            CapabilityRequirement::ReplayIdentityValidation,
+            R::ExclusiveStoreLease,
+            R::StableStoreIdentity,
+            R::StoreReadback,
+            R::StoreTruncation,
+            R::ExactU64Offsets,
+            R::MediaPersistence,
+            R::AtomicCheckpointReplacement,
+            R::IdempotentSeal,
+            R::FiniteSnapshotValidation,
         ]);
+        for (reject, dimension) in [
+            (query.mode != SourceMode::FiniteVod, D::SourceMode),
+            (
+                !matches!(
+                    query.range,
+                    RangeCapability::WholeResources | RangeCapability::CompleteEncryptedResources
+                ),
+                D::Range,
+            ),
+            (
+                query.inputs.len() > 2
+                    || (query.inputs.len() == 2
+                        && query.embedded == crate::EmbeddedAudio::Keep
+                        && query.inputs[0].1.codecs.contains(&InputCodec::AacLc)),
+                D::TrackSelection,
+            ),
+            (query.subtitles, D::Subtitles),
+            (query.experimental_gcm, D::Experimental),
+        ] {
+            if reject {
+                result.rejections.push(InputCapabilityRejection {
+                    input: None,
+                    dimension,
+                });
+            }
+        }
+    }
+    if native_recovery {
+        result
+            .requirements
+            .push(CapabilityRequirement::NativeCheckpointPersistence);
+    }
+    if native_recovery || portable {
+        result
+            .requirements
+            .push(CapabilityRequirement::ReplayIdentityValidation);
         if query
             .inputs
             .iter()
@@ -498,6 +553,28 @@ pub fn query_capability(query: &CapabilityQuery) -> CapabilityDecision {
         }
     }
     for (index, (id, input)) in query.inputs.iter().enumerate() {
+        if portable {
+            for (reject, dimension) in [
+                (input.container == InputContainer::PackedAac, D::Container),
+                (input.codecs.contains(&InputCodec::Hevc), D::Codec),
+                (
+                    !matches!(
+                        input.encryption,
+                        InputEncryption::Clear
+                            | InputEncryption::Aes128
+                            | InputEncryption::ClearAndAes128
+                    ),
+                    D::Encryption,
+                ),
+            ] {
+                if reject {
+                    result.rejections.push(InputCapabilityRejection {
+                        input: Some(id.clone()),
+                        dimension,
+                    });
+                }
+            }
+        }
         let mut selected = input.clone();
         if selected.encryption == InputEncryption::Aes256Gcm
             && query.experimental_gcm
@@ -522,7 +599,8 @@ pub fn query_capability(query: &CapabilityQuery) -> CapabilityDecision {
                 });
             }
         }
-        let (rejections, requirements) = validate_input(&selected, query, native_recovery);
+        let (rejections, requirements) =
+            validate_input(&selected, query, native_recovery || portable);
         result
             .rejections
             .extend(

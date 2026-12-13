@@ -1,6 +1,7 @@
 # Documentation
 
 - [Engine sessions, output, recovery and AAC repair](engine.md)
+- [Portable host recovery for Native and WASM](portable-recovery.md)
 - [Native file finalization: Copy and optional InPlace faststart](engine.md#native-file-finalization)
 - [1.1 migration](migration-1.1.md)
 - [Capabilities and player limits](support.md)

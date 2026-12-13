@@ -770,7 +770,9 @@ impl SessionCore {
         path: &Path,
         recovery: RecoveryOptions,
     ) -> EngineResult<EngineMediaReport> {
-        if self.subtitle_sink.is_some() && !self.durable_subtitles() {
+        if self.portable_revision.is_some()
+            || (self.subtitle_sink.is_some() && !self.durable_subtitles())
+        {
             return self.finish(Err(fail(EngineErrorKind::InvalidOptions)));
         }
         if recovery.in_place() && (1..8).contains(&recovery.header_reserve) {

@@ -41,7 +41,13 @@ rejection reason before presenting a combination to users.
 
 ## Persistence
 
-Native recoverable fMP4/classic outputs require a filesystem supporting
+`OutputTarget::RecoverableFragmentedStore` selects [portable recovery](portable-recovery.md)
+on Native and WASM. It requires a stable private object, fenced exclusive access,
+readback, truncation, exact offsets, media persistence, atomic checkpoints and
+idempotent sealing. Encrypted replay also needs stable provider versions.
+`FragmentedWriter` continues to reject resume.
+
+Native recoverable fMP4/classic file outputs require a filesystem supporting
 same-directory hard links. The caller persists checkpoints and directory entries,
 rebuilds source/key providers and replays the required bounded window. Generic
 borrowed writers, collected bytes and WASM filesystem recovery are not supported

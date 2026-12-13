@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_COMPRESSED_BYTES = 1024 * 1024
-PUBLIC_EXAMPLES = {'engine_demo', 'probe_demo', 'continuous_demo', 'continuous_wasm', 'multitrack_demo', 'multitrack_wasm'}
+PUBLIC_EXAMPLES = {'portable_demo', 'portable_wasm', 'engine_demo', 'probe_demo', 'continuous_demo', 'continuous_wasm', 'multitrack_demo', 'multitrack_wasm'}
 # Both include_bytes! and runtime file reads in the library's unit tests matter.
 # Engine examples embed small TS/video and fMP4/audio inputs.
 PUBLIC_FIXTURES = {
@@ -27,7 +27,7 @@ PUBLIC_FIXTURES = {
     'sample_crypto/fmp4_hevc_clear/init.mp4', 'sample_crypto/fmp4_hevc_clear/seg1.m4s',
 }
 REQUIRED = {
-    'src/engine.rs', 'src/state_codec.rs', 'docs/engine.md', 'docs/probe.md',
+    'src/engine.rs', 'src/state_codec.rs', 'docs/engine.md', 'docs/probe.md', 'docs/portable-recovery.md',
     'docs/README.md', 'docs/support.md', 'docs/runtime-tests.md',
     'docs/migration-1.1.md',
 } | {f'examples/{name}.rs' for name in PUBLIC_EXAMPLES} | {
@@ -111,7 +111,16 @@ def main():
             '--doc', '--target-dir', str(target), cwd=crate)
         run('cargo', 'run', '--offline', '--locked', '--example', 'engine_demo', '--target-dir', str(target), cwd=crate)
         run('cargo', 'run', '--offline', '--locked', '--features', 'serde', '--example', 'probe_demo', '--target-dir', str(target), cwd=crate)
+        run('cargo', 'run', '--offline', '--locked', '--no-default-features', '--example', 'portable_demo', '--target-dir', str(target), cwd=crate)
+        digests = Path(temporary) / 'portable-native.txt'
+        with digests.open('w') as out:
+            subprocess.run([str(target / 'debug/examples/portable_demo'), '--digests'], cwd=crate, stdout=out, check=True)
         bindings = Path(temporary) / 'bindings'
+        run('cargo', 'build', '--offline', '--locked', '--no-default-features',
+            '--target', 'wasm32-unknown-unknown', '--example', 'portable_wasm', '--target-dir', str(target), cwd=crate)
+        run('wasm-bindgen', str(target / 'wasm32-unknown-unknown/debug/examples/portable_wasm.wasm'),
+            '--target', 'web', '--out-dir', str(bindings))
+        run('node', str(ROOT / 'scripts/test_portable_wasm.mjs'), str(bindings / 'portable_wasm.js'), str(digests), cwd=crate)
         run('cargo', 'build', '--offline', '--locked', '--no-default-features', '--features', 'serde',
             '--target', 'wasm32-unknown-unknown', '--example', 'continuous_wasm', '--target-dir', str(target), cwd=crate)
         run('wasm-bindgen', str(target / 'wasm32-unknown-unknown/debug/examples/continuous_wasm.wasm'),
@@ -124,7 +133,7 @@ def main():
         run('node', str(ROOT / 'scripts/test_multitrack_wasm.mjs'), str(bindings / 'multitrack_wasm.js'), str(ROOT), cwd=crate)
     evidence.update({'publishDryRun': True, 'extractedExamples': True,
                      'extractedUnitTestMatrix': True, 'extractedDoctests': True,
-                     'wasmRuntimeExamples': 2})
+                     'wasmRuntimeExamples': 3})
     output = ROOT / 'target/runtime/package-evidence.json'
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(evidence, indent=2) + '\n')

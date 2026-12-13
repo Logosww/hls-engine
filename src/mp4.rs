@@ -508,7 +508,12 @@ fn moov_box(
             .map(|(id, _)| *id as usize)
             .max()
             .unwrap_or(tracks.len());
-        out.extend_from_slice(&mvhd_box(movie_timescale, movie_duration, last_id)?);
+        out.extend_from_slice(&mvhd_box(
+            movie_timescale,
+            movie_duration,
+            last_id,
+            creation_time(),
+        )?);
         for (index, track) in tracks.iter().enumerate() {
             let (id, meta) = metadata
                 .get(index)
@@ -648,7 +653,11 @@ fn classic_edits(track: &Mp4Track, movie_timescale: u32) -> Result<(Vec<(u64, i6
 
 fn mdia_box(track: &Mp4Track, media_duration: u64, chunks: &[ChunkMeta]) -> Result<Vec<u8>> {
     boxed_result(b"mdia", |out| {
-        out.extend_from_slice(&mdhd_box(track_timescale(track), media_duration)?);
+        out.extend_from_slice(&mdhd_box(
+            track_timescale(track),
+            media_duration,
+            creation_time(),
+        )?);
         out.extend_from_slice(&hdlr_box(track));
         out.extend_from_slice(&minf_box(track, chunks)?);
         Ok(())
@@ -695,8 +704,7 @@ fn stbl_box(track: &Mp4Track, chunks: &[ChunkMeta]) -> Result<Vec<u8>> {
     })
 }
 
-fn mvhd_box(timescale: u32, duration: u64, track_count: usize) -> Result<Vec<u8>> {
-    let creation = creation_time();
+fn mvhd_box(timescale: u32, duration: u64, track_count: usize, creation: u32) -> Result<Vec<u8>> {
     let wide = duration > u64::from(u32::MAX);
     full_box_result(b"mvhd", u8::from(wide), 0, |out| {
         if wide {
@@ -772,8 +780,7 @@ fn tkhd_box(track: &Mp4Track, track_id: u32, duration: u64) -> Result<Vec<u8>> {
     })
 }
 
-fn mdhd_box(timescale: u32, duration: u64) -> Result<Vec<u8>> {
-    let creation = creation_time();
+fn mdhd_box(timescale: u32, duration: u64, creation: u32) -> Result<Vec<u8>> {
     let wide = duration > u64::from(u32::MAX);
     full_box_result(b"mdhd", u8::from(wide), 0, |out| {
         if wide {
@@ -1655,6 +1662,7 @@ fn fragmented_moov_box(tracks: &[FragmentedTrack], offsets: &[u64]) -> Result<Ve
                 .map(|t| t.track_id as usize)
                 .max()
                 .unwrap_or(0),
+            0, // Reproducible init segment across clocks and recovery attempts.
         )?);
         for (track, offset) in tracks.iter().zip(offsets) {
             out.extend_from_slice(&metadata::decorate(
@@ -1725,7 +1733,7 @@ fn fragmented_tkhd_box(track: &FragmentedTrack) -> Result<Vec<u8>> {
 
 fn fragmented_mdia_box(track: &FragmentedTrack) -> Result<Vec<u8>> {
     boxed_result(b"mdia", |out| {
-        out.extend_from_slice(&mdhd_box(track.timescale, 0)?);
+        out.extend_from_slice(&mdhd_box(track.timescale, 0, 0)?);
         out.extend_from_slice(&fragmented_hdlr_box(track));
         out.extend_from_slice(&fragmented_minf_box(track)?);
         Ok(())
@@ -2200,9 +2208,9 @@ mod tests {
             u64::from(u32::MAX) + 1,
         ] {
             let version = u8::from(duration > u64::from(u32::MAX));
-            assert_eq!(mvhd_box(1000, duration, 1).unwrap()[8], version);
+            assert_eq!(mvhd_box(1000, duration, 1, 0).unwrap()[8], version);
             assert_eq!(tkhd_box(&track, 1, duration).unwrap()[8], version);
-            assert_eq!(mdhd_box(48000, duration).unwrap()[8], version);
+            assert_eq!(mdhd_box(48000, duration, 0).unwrap()[8], version);
             let edits = edts_box(duration, duration, 0).unwrap();
             assert_eq!(edits[16], version);
         }

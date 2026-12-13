@@ -423,6 +423,34 @@ impl MultiState {
     }
 }
 impl EngineSession {
+    /// Restore an exclusive host store. Re-submit the finite snapshots before
+    /// writing unless the archive is finalizing or completed.
+    pub fn restore_portable(
+        inputs: EngineInputs,
+        keys: KeySession,
+        options: EngineOptions,
+        checkpoint: PortableCheckpoint,
+    ) -> EngineResult<Self> {
+        checkpoint.check_budget(options.limits.metadata)?;
+        let mut session = Self::new(inputs, keys, options)?;
+        if session.state.lock().unwrap().configuration != checkpoint.inner.configuration {
+            return Err(fail(EngineErrorKind::ResumeConflict));
+        }
+        session.core.portable_revision = Some(checkpoint.revision());
+        session.core.recovery = Some(checkpoint.inner);
+        Ok(session)
+    }
+    /// Write one complete strict VOD fMP4 to an exclusive, recoverable host lease.
+    /// See [RecoveryStore] for crash consistency and cancellation obligations.
+    pub async fn write_recoverable_to_store(
+        self,
+        store: &mut dyn RecoveryStore,
+        durability: CheckpointDurability,
+    ) -> EngineResult<EngineReport> {
+        let media = self.core.recoverable_store(store, durability).await?;
+        Ok(self.state.lock().unwrap().report(media))
+    }
+
     /// Restore a native file session. Re-submit required snapshots and subtitle cues
     /// before running the file writer; validation precedes any output modification.
     #[cfg(not(target_arch = "wasm32"))]

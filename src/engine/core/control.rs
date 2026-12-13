@@ -51,6 +51,7 @@ pub(super) enum WindowActivity {
 pub(super) struct State {
     pub lanes: Vec<LaneState>,
     pub global_history: bool,
+    pub portable: bool,
     pub state: EngineState,
     pub reason: Option<EngineEndReason>,
     pub paused: bool,
@@ -419,7 +420,7 @@ impl ControlHandle {
     /// Seal the old generation. New-generation acceptance waits for its committed drain.
     pub fn restart(&self, input: &InputId, generation: u64) -> EngineResult<()> {
         let mut state = self.shared.inner.lock().unwrap();
-        if state.state.terminal() || state.reason.is_some() {
+        if state.state.terminal() || state.reason.is_some() || state.portable {
             return Err(fail(EngineErrorKind::Closed));
         }
         let lane = state

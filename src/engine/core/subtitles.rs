@@ -907,7 +907,6 @@ fn cue_identity(cue: &SubtitleCue) -> [u8; 32] {
     crate::resume::digest(&bytes)
 }
 impl MultiState {
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn save_subtitles(&self, out: &mut Vec<u8>, durable: bool) {
         if durable {
             self.next_receipt.put(out);

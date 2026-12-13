@@ -109,3 +109,7 @@ required-features = ["serde"]
 [[example]]
 name = "engine_budget"
 required-features = ["serde"]
+
+[[example]]
+name = "portable_wasm"
+crate-type = ["cdylib"]

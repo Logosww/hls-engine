@@ -64,6 +64,7 @@ impl std::fmt::Debug for EngineCause<'_> {
 /// Redacted diagnostics. Inspect typed causes explicitly; they are never formatted here.
 pub struct EngineError {
     pub(super) kind: EngineErrorKind,
+    pub(super) store: Option<(StoreStage, StoreError)>,
     pub(super) slot: Option<SegmentSlot>,
     pub(super) resource: Option<Box<ResourceError>>,
     pub(super) sample: Option<Box<crate::crypto::sample::SampleError>>,
@@ -73,6 +74,10 @@ pub struct EngineError {
     pub(super) completed: Vec<EngineOutputReport>,
 }
 impl EngineError {
+    /// Redacted host failure. A Completed commit failure follows successful sealing.
+    pub fn store_error(&self) -> Option<(StoreStage, StoreError)> {
+        self.store
+    }
     /// Diagnostic for `AacTimestampOverlap`; absent on unrelated timeline errors.
     pub fn aac_overlap_error(&self) -> Option<&AacTimestampOverlapError> {
         self.aac_overlap.as_deref()
@@ -138,6 +143,7 @@ impl std::fmt::Debug for EngineError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EngineError")
             .field("kind", &self.kind)
+            .field("store", &self.store)
             .field("slot", &self.slot)
             .finish_non_exhaustive()
     }

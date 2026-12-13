@@ -325,6 +325,14 @@ cargo run --locked --example engine_export -- input.m3u8 output.mp4 --in-place
 cargo run --locked --example engine_export -- input.m3u8 output.mp4 --in-place --header-reserve-bytes 0
 ```
 
+## Portable store recovery
+
+Use `EngineSession::restore_portable` and `write_recoverable_to_store` for a
+finite, strict fMP4 recording on a host-owned exclusive lease. The
+[host contract](portable-recovery.md) covers replay, error handling, version 1
+archives, durability and offline completion. A confirmed checkpoint is the
+durable progress boundary. Runtime download limits can change on recovery.
+
 ## Native file recovery
 
 `write_recoverable_to_file(path, RecoveryOptions)` writes a persistent

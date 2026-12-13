@@ -239,3 +239,24 @@ target/release/examples/window_admission pending
 target/release/examples/window_admission poll
 target/release/examples/metrics_budget fixed
 ```
+
+## Portable prefix verification
+
+On 2026-12-13, a Native release build on Apple Silicon streamed a simulated
+zero-padded final mdat. The timer covers the resumed writer through verified
+truncation, where the test deliberately loses the host acknowledgement.
+It excludes fixture construction. The synthetic padding exercises storage
+arithmetic and hashing only. See [reproduction commands](runtime-tests.md#portable-recovery-verification).
+
+| Committed bytes | Uncommitted tail | Read calls | Largest read | Archive | Wall time |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 8,388,608 | 2 MiB | 32 | 256 KiB | 8,824 B | 24.86 ms |
+| 4,294,967,396 | 2 MiB | 16,385 | 256 KiB | 8,824 B | 8.39 s |
+
+The isolated large test reported 5,177,344 bytes maximum RSS using
+`/usr/bin/time -l` on the release test binary with `--ignored r09 --nocapture`.
+A repeat alongside other tests took 9.11 s. The host synthesizes zeroes on
+demand and retains no log per block. The engine also retains bounded metadata,
+the init segment and pending replay samples. Checkpoint size varies with
+the selected tracks, queued descriptors, samples and history. Measure
+real storage and Promise latency separately.

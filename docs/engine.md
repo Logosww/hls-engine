@@ -59,7 +59,7 @@ when resuming an existing checkpoint.
 
 ## Runtime download scheduling
 
-The local 1.6.0-rc.0 candidate lets any clone of the Native or WASM handle
+Version 1.6.0 lets any clone of the Native or WASM handle
 replace both limits. Without updates the configured window stays fixed.
 The initial limits place no ceiling on later targets. The host owns throttling, retry policy and any
 adaptive algorithm. Standalone Probe requests have independent budgets.

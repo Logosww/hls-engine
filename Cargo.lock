@@ -360,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "hls-engine"
-version = "1.6.0-rc.0"
+version = "1.6.0"
 dependencies = [
  "aes",
  "aes-gcm",

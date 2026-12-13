@@ -11,10 +11,10 @@ parsing belong to the application. The engine does not transcode media.
 
 ```toml
 [dependencies]
-hls-engine = "1.5"
+hls-engine = "1.6"
 ```
 
-The local 1.6.0-rc.0 candidate adds [runtime download scheduling](docs/engine.md#runtime-download-scheduling)
+Version 1.6.0 adds [runtime download scheduling](docs/engine.md#runtime-download-scheduling)
 on Native and WASM. Use `handle.set_download_window(DownloadWindow::new(2, 32 << 20))?`
 to change both limits while the session runs. [Session metrics](docs/engine.md#session-metrics)
 show the current target, revision and outstanding reservations alongside progress.
@@ -104,7 +104,7 @@ transcoding are outside the supported profile.
 
 ## Recovery and ownership
 
-The 1.6 candidate adds [portable fMP4 recovery](docs/portable-recovery.md)
+Version 1.6.0 adds [portable fMP4 recovery](docs/portable-recovery.md)
 for finite VOD on Native and WASM. Supply an exclusive `RecoveryStore` and use
 `write_recoverable_to_store` with `PortableCheckpoint`. Run the interruption
 demo with `cargo run --locked --no-default-features --example portable_demo`.

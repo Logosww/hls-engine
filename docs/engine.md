@@ -17,8 +17,8 @@ snapshots/ENDLIST and explicit per-input EOF use the same core as open input.
 
 Use `EngineOptions::with_download_concurrency(n)` to configure concurrent media
 reads for built-in and custom sources, on native and WASM. The default is four.
-`n` bounds the combined number of in-flight and ready, unconsumed downloads
-across the operation. Set the separate download window byte budget through
+`n` sets the initial admission limit for in-flight and ready, unconsumed
+downloads across the operation. Set the separate byte budget through
 `EngineLimits::with_download_buffer_bytes` (default 64 MiB). This accommodates
 four downloads at the default 16 MiB per-resource reservation. Set concurrency
 to one for serial reads.
@@ -57,9 +57,106 @@ or speculative key state. Recovery validates replay through the existing serial
 path before opening the download window. Concurrency and window size may change
 when resuming an existing checkpoint.
 
+## Runtime download scheduling
+
+The local 1.6.0-rc.0 candidate lets any clone of the Native or WASM handle
+replace both limits. Without updates the configured window stays fixed.
+The initial limits place no ceiling on later targets. The host owns throttling, retry policy and any
+adaptive algorithm. Standalone Probe requests have independent budgets.
+
+```rust
+use hls_engine::{DownloadWindow, DownloadWindowStatus, EngineHandle, EngineResult};
+
+fn reduce(handle: &EngineHandle) -> EngineResult<DownloadWindowStatus> {
+    let applied = handle.set_download_window(DownloadWindow::new(2, 32 << 20))?;
+    let now = handle.metrics();
+    // Another clone may already have changed the target again.
+    assert!(now.download_window().revision() >= applied.revision());
+    Ok(applied)
+}
+```
+
+Updates, admissions and metrics snapshots use one session lock. The synchronous
+result acknowledges the accepted pair and its revision. A changed pair advances
+the revision from its initial value of zero. Reapplying the same pair keeps the
+revision and reports current excess. The same validation applies at startup and
+at runtime. A zero value or an insufficient parallel budget returns
+`EngineErrorKind::InvalidOptions` without changing the session. Revision
+overflow returns `TimeOverflow`. Neither error fails the writer.
+
+A handle accepts updates before the writer starts, during preparation, running,
+VOD pause and output backpressure. Calls from event callbacks are safe. After
+stop or cancellation is accepted, while draining or finalizing, and after
+termination or writer drop, the setter returns `Closed`. Queries remain available.
+Updates perform no I/O, polling or implicit resume.
+
+When an in-order parallel read is pending, increasing either limit can make
+room for more work. If both a slot and byte capacity are available, the
+engine signals the writer after releasing the control lock. Its next poll
+checks the latest target and queued descriptors, even if every current
+Source read is still pending. For example, growing from two to four slots
+with a 64 MiB budget can start reads three and four before read one finishes.
+A byte-only increase can do the same when slots were already free.
+
+Several updates before that poll share a notification. Repeating a target
+or shrinking alone requests no refill. A paused writer waits for resume,
+and a blocked sink still controls output backpressure. The host must keep
+driving the writer future. The acknowledgment guarantees neither immediate
+I/O nor a full window. The scheduler never waits solely for window capacity.
+
+For each new prefetch, concurrency must exceed one, a slot must be free and
+the whole reservation must fit the remaining byte budget. A shrink may leave
+existing slots above either limit. This includes slots reserved before their
+first poll. Ordered consumption releases them, with no fixed time to drain. For
+example, after reducing four 16 MiB reservations to two slots and 32 MiB,
+three slots exceed the target. Two fill it exactly. At one, another 16 MiB
+reservation fits. This excerpt shows the first release.
+
+```json
+{
+  "download_window": {
+    "revision": "1", "concurrency": 2, "buffer_bytes": "33554432", "over_target": true
+  },
+  "downloads": {
+    "in_flight": 2, "ready": 1, "reserved_bytes": "50331648",
+    "buffered_bytes": "1048576", "peak_buffered_bytes": "2097152"
+  }
+}
+```
+
+`over_target` means `in_flight + ready > concurrency` or
+`reserved_bytes > buffer_bytes`. It says nothing about throttling or
+`EngineState::Draining`. A required descriptor already in the window is reused
+even above target. On a miss, the writer may evict speculative slots from the
+tail only until the required read can proceed. Evicted descriptors remain
+queued and may require another read. Matching uses the full descriptor,
+including input, generation, range and encryption context.
+
+At one slot the writer consumes matching work first and starts direct reads
+only when old slots are gone. Raising the target during a direct read lets that
+read finish once. A new session starts with its own options, revision zero and
+an empty window. Resume validation stays serial. The target, revision and
+statistics are excluded from configuration IDs and checkpoints.
+
+### JSON bridge
+
+With `serde`, deserialize a `DownloadWindow` from a slot count and a decimal
+byte string. The portable wire accepts `u32` slot counts on both platforms.
+A larger native `usize` cannot be serialized through this bridge. Reject
+out-of-range values before any JS-to-integer conversion. The
+[WASM recorder](../examples/continuous_wasm.rs) takes a JSON string and
+returns a serialized `DownloadWindowStatus`.
+
+```js
+const target = { concurrency: 2, buffer_bytes: String(32n * 1024n * 1024n) }
+const applied = JSON.parse(recorder.set_download_window(JSON.stringify(target)))
+const snapshot = JSON.parse(recorder.metrics())
+const laterUpdate = BigInt(snapshot.download_window.revision) > BigInt(applied.revision)
+```
+
 ## Session metrics
 
-Version 1.5.0 adds the same read-only API on Native and WASM.
+Native and WASM expose the same read-only API.
 Enable `features = ["serde"]` for JSON bridge integration.
 Run `cargo run --locked --features serde --example engine_demo` for snapshots
 before the first commit and after output completion. The
@@ -78,6 +175,7 @@ does not poll any future. Use one snapshot when comparing fields.
 | `input.downloaded_bytes()` | `downloaded_bytes` | Validated media consumed in order at the existing `downloaded()` point |
 | `input.committed_bytes()` | `committed_bytes` | Original lengths of logically committed segments, updated with the watermark |
 | `input.map_bytes()` | `map_bytes` | Initialization bytes loaded on cache misses, including reloads |
+| `metrics.download_window()` | `download_window` | Target, revision and excess at the same instant as occupancy |
 | `metrics.downloads()` or `report.media().download_stats()` | `downloads` | One shared `EngineDownloadStats` window |
 | `metrics.bytes_written()` or `report.media().bytes_written()` | `bytes_written` | Absolute engine output across all parts |
 
@@ -101,12 +199,12 @@ completed size, including parts evicted from retained history.
 
 Each download accessor has the same snake_case JSON name. `in_flight()` counts
 pending futures including those waiting for another poll. `ready()` includes
-errors waiting for ordered delivery. Their sum is bounded by download concurrency.
+errors waiting for ordered delivery. Their sum can exceed the target after a shrink.
 `reserved_bytes()` covers both kinds of slots. `buffered_bytes()` counts only
 successful ready payloads and cannot exceed the reservation. A full byte budget
 can prevent another read even with a free slot. `peak_buffered_bytes()` captures
-even a ready result consumed in the same poll. Serial mode bypasses the window
-and reports five zeros.
+even a ready result consumed in the same poll. A session that stays serial
+reports five zeros. Switching to serial retains the peak after occupancy drains.
 
 The window excludes Source internals, MAP caches, key material, decryption,
 sample queues and output buffers. For queue and sample limits see `EnginePeaks`.
@@ -128,7 +226,9 @@ input and watermark before combining progress across sessions.
 Diagnostic report schema 1 adds the three byte fields to each input and
 `downloads` to `media`. Strict consumers should allow these fields before
 upgrading and treat absent fields from 1.4 as unavailable. The standalone
-snapshot includes `scope`. Byte values and wide counters are decimal strings.
+snapshot includes `scope` and, since 1.6, `download_window`. The final report
+keeps the existing `downloads` shape. Byte values and wide counters use decimal
+strings.
 Use `BigInt` in JavaScript, keeping the strings for JSON round trips. Slot counts
 are JSON numbers. The bridge can map names to camelCase. A snapshot while the
 first of two downloads is pending looks like this.
@@ -136,6 +236,9 @@ first of two downloads is pending looks like this.
 ```json
 {
   "scope": "session",
+  "download_window": {
+    "revision": "0", "concurrency": 2, "buffer_bytes": "8388608", "over_target": false
+  },
   "inputs": [{
     "input_id": "primary", "total": null, "discovered": "2", "accepted": "2",
     "downloaded": "0", "downloaded_bytes": "0", "committed_bytes": "0",
@@ -149,7 +252,8 @@ first of two downloads is pending looks like this.
 }
 ```
 
-See [measurement results](benchmarks.md#session-metrics) for polling costs.
+See the benchmarks for [polling](benchmarks.md#session-metrics) and
+[window updates](benchmarks.md#runtime-download-scheduling).
 
 ## Native file finalization
 

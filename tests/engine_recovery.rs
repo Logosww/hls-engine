@@ -1395,11 +1395,19 @@ async fn evicted_ts_lookahead_preserves_gap_timing_and_collapse() {
             // includes it in the resumed session. A stays behind the watermark.
             let replay = Temp::new();
             let cp = interrupt(&replay).await;
-            let report = make(Some(cp), 0, false)
+            let resumed = make(Some(cp), 0, false);
+            resumed
+                .handle()
+                .set_download_window(DownloadWindow::new(2, 32 << 20))
+                .unwrap();
+            let report = resumed
                 .write_recoverable_to_file(replay.output(), capture(false).0)
                 .await
                 .unwrap();
             let input = &report.media().inputs()[0];
+            // B is larger than C. Only C should have used the window.
+            assert!(b > c);
+            assert_eq!(report.media().download_stats().peak_buffered_bytes(), c);
             assert_eq!(input.downloaded_bytes(), b + c);
             assert_eq!(input.committed_bytes(), b + c);
             assert_eq!(input.committed(), 3);

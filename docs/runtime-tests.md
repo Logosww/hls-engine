@@ -82,3 +82,44 @@ The runtime harness compares 11 reports and one error under
 against a loopback server. Only the logical read appears in the report.
 Host UI opt-in, request policy and end-to-end deadlines require separate
 integration in the consuming application.
+
+## Runtime download scheduling
+
+Run the admission and recovery tests without serde, then compare the shared
+cases under Native, Node WASM and Chrome.
+
+```sh
+cargo test --locked --no-default-features --test engine_concurrency --test engine_recovery
+cargo test --locked --features serde --test engine_concurrency --lib
+cargo check --locked --target wasm32-unknown-unknown --no-default-features
+python3 scripts/verify_runtime.py --browser
+```
+
+The runtime harness and native integration tests both execute
+`tests/support/download_window.rs`. A controlled Source records starts and
+releases independently of progress events. Per-segment gates allow reads to
+finish out of order. The shared tests compare normalized fMP4 output with
+fixed-window runs on each platform. The harness compares normalized output hashes,
+revision numbers, buffer peaks and read order across platforms under
+`report.download_window` in the runtime evidence.
+
+| Cases | What is verified | Platform |
+| --- | --- | --- |
+| S01–S02 | Fixed serial and parallel output, pre-start override, idempotence and atomic rejection. Rust wire tests and the JS recorder check integer overflow. | Native and WASM |
+| S03–S05 | Four to two slots, byte-only shrink with mixed ranges, expansion constrained by reservations and subsequent growth. | Native and WASM |
+| S06–S08 | Parallel to serial and back with a pending direct read, exact cross-input evictions on identical URLs, ordered error delivery. | Native and WASM |
+| S09 | Update from a commit callback, paused VOD, Live and EVENT restrictions. A blocked AsyncWrite and the JS recorder’s pending write exercise backpressure. | Native and WASM |
+| S10 | Two threads race cloned handles while another session and Probe run. The single-threaded WASM suite shares updates via clones and callbacks. | Thread contention is Native only |
+| S11 | Stop, cancel, completion, failure and writer drop retain a closed snapshot. A native race also reenters the handle from Source destructors. | Native and WASM |
+| S12 | Change initial limits at restore, shrink and expand during continuation, preserve the verified prefix, discard an uncommitted tail and count pending TS replay outside the window. | Native file recovery only |
+
+For S05 the tests hold every Source read pending. A counting waker checks
+that an increase signals the writer, repeated targets stay quiet and multiple
+updates share a wake. They exercise growth of either limit, a subsequent
+shrink before the poll, pause, cancellation, stop and a later read failing
+out of order. A native Tokio task must reach four reads from two without a
+timer, Source completion or manual poll supplying the wake.
+
+The [benchmarks](benchmarks.md#expansion-during-a-pending-read) compare
+slow-head latency, pending-poll cost, throughput and extra media reads. HTTP retry and rate-limit decisions remain
+host integration tests.

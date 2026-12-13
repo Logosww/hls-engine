@@ -14,8 +14,10 @@ parsing belong to the application. The engine does not transcode media.
 hls-engine = "1.5"
 ```
 
-Version 1.5.0 adds [session metrics](docs/engine.md#session-metrics)
-for consumed and committed media bytes, MAP loads, the download window and output.
+The local 1.6.0-rc.0 candidate adds [runtime download scheduling](docs/engine.md#runtime-download-scheduling)
+on Native and WASM. Use `handle.set_download_window(DownloadWindow::new(2, 32 << 20))?`
+to change both limits while the session runs. [Session metrics](docs/engine.md#session-metrics)
+show the current target, revision and outstanding reservations alongside progress.
 Run `cargo run --locked --features serde --example engine_demo` from this checkout.
 
 Disable `default-source` with `default-features = false` to provide your own
@@ -29,7 +31,7 @@ Disable `default-source` with `default-features = false` to provide your own
 
 ## Inspect selected media
 
-Version 1.5.0 also provides a [bounded media probe](docs/probe.md).
+The engine provides a [bounded media probe](docs/probe.md).
 Call `probe(ProbeRequest::new(input, snapshot)).await` to inspect actual
 media before creating an output. Unverified inputs remain visible, including
 external audio skipped by a shared budget. Run the offline bridge example

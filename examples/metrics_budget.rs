@@ -9,13 +9,37 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, Instant},
 };
 use tokio::io::AsyncWrite;
+
+#[derive(Debug)]
+struct CountReads {
+    source: MemorySource,
+    reads: Arc<AtomicUsize>,
+}
+impl Source for CountReads {
+    fn read_text<'a>(
+        &'a self,
+        location: &'a SourceLocation,
+    ) -> Pin<Box<dyn Future<Output = SourceResult<TextResource>> + Send + 'a>> {
+        self.source.read_text(location)
+    }
+    fn read_bytes<'a>(
+        &'a self,
+        location: &'a SourceLocation,
+        range: Option<&'a ByteRange>,
+    ) -> Pin<Box<dyn Future<Output = SourceResult<Vec<u8>>> + Send + 'a>> {
+        if matches!(location,SourceLocation::Url(url) if url.path()=="/media") {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+        }
+        self.source.read_bytes(location, range)
+    }
+}
 
 struct Sink {
     slow: bool,
@@ -46,8 +70,14 @@ impl AsyncWrite for Sink {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let mode = std::env::args().nth(1).expect("idle, poll or slow");
-    assert!(matches!(mode.as_str(), "idle" | "poll" | "slow"));
+    let mode = std::env::args().nth(1).expect("benchmark mode");
+    let interval = match mode.as_str() {
+        "idle" | "poll" | "slow" | "fixed" => None,
+        "periodic" => Some(64),
+        "frequent" => Some(1),
+        _ => panic!("expected idle, poll, slow, fixed, periodic or frequent"),
+    };
+    let scheduling = matches!(mode.as_str(), "fixed" | "periodic" | "frequent");
     let slow = mode == "slow";
     let count = if slow { 128 } else { 2048 };
     let id = InputId::new("primary").unwrap();
@@ -74,6 +104,17 @@ async fn main() {
         PlaylistContext::new(id.clone(), 0),
     )
     .unwrap();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let source: Arc<dyn Source> = if scheduling {
+        Arc::new(CountReads {
+            source,
+            reads: reads.clone(),
+        })
+    } else {
+        Arc::new(source)
+    };
+    let control = Arc::new(OnceLock::<EngineHandle>::new());
+    let callback = control.clone();
     let events = Arc::new(AtomicUsize::new(0));
     let counter = events.clone();
     let options = EngineOptions::default()
@@ -82,23 +123,35 @@ async fn main() {
                 .with_queue(count, 8 << 20)
                 .with_history(4),
         )
-        .with_on_event(Arc::new(move |_| {
+        .with_on_event(Arc::new(move |event| {
             counter.fetch_add(1, Ordering::Relaxed);
+            if let (Some(every), EngineEvent::Committed { input, .. }) = (interval, event)
+                && input.committed() % every == 0
+            {
+                let n = if input.committed() / every % 2 == 1 {
+                    2
+                } else {
+                    4
+                };
+                callback
+                    .get()
+                    .unwrap()
+                    .set_download_window(DownloadWindow::new(n, n as u64 * (16 << 20)))
+                    .unwrap();
+            }
         }));
     let session = EngineSession::new(
-        EngineInputs::new(
-            EngineInput::new(id.clone(), Arc::new(source)),
-            EmbeddedAudio::Keep,
-        ),
+        EngineInputs::new(EngineInput::new(id.clone(), source), EmbeddedAudio::Keep),
         sample::keys(Arc::new(sample::Provider)),
         options,
     )
     .unwrap();
     let handle = session.handle();
+    control.get_or_init(|| handle.clone());
     handle.accept_snapshot(&id, &snapshot).unwrap();
     drop(snapshot);
     let (stop, rx) = std::sync::mpsc::channel();
-    let sampler = (mode != "idle").then(|| {
+    let sampler = matches!(mode.as_str(), "poll" | "slow").then(|| {
         std::thread::spawn(move || {
             let mut polls = 0;
             while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
@@ -123,11 +176,25 @@ async fn main() {
         thread.join().unwrap()
     });
     assert_eq!(report.media().inputs()[0].committed(), count as u64);
-    println!(
-        "{}",
-        serde_json::json!({"mode": mode, "segments": count,
+    let mut result = serde_json::json!({"mode": mode, "segments": count,
         "mib_per_second": (segment.len()*count) as f64 / 1048576.0 / seconds,
         "peak_live_bytes": peak, "initial_live_bytes": base, "polls": polls,
-        "events": events.load(Ordering::Relaxed), "output":report.media().bytes_written()})
-    );
+        "events": events.load(Ordering::Relaxed), "output":report.media().bytes_written()});
+    if scheduling {
+        result["updates"] = control
+            .get()
+            .unwrap()
+            .metrics()
+            .download_window()
+            .revision()
+            .into();
+        result["peak_buffered_bytes"] =
+            report.media().download_stats().peak_buffered_bytes().into();
+        result["extra_media_reads"] = reads
+            .load(Ordering::Relaxed)
+            .checked_sub(count)
+            .unwrap()
+            .into();
+    }
+    println!("{result}");
 }

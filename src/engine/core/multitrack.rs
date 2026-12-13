@@ -324,6 +324,20 @@ impl EngineHandle {
         self.core.shared.signal.wake();
         Ok(())
     }
+    /// Atomically replace both admission limits without polling or cancelling reads.
+    /// Growth can wake a pending parallel read to admit more work on the next
+    /// writer poll. Existing reservations can temporarily exceed the target.
+    /// One slot selects serial reads once existing work drains. Safe inside
+    /// event callbacks.
+    ///
+    /// Returns InvalidOptions for zero limits or a parallel budget smaller than
+    /// one maximum resource, and Closed once stopping, cancelled or finished.
+    pub fn set_download_window(
+        &self,
+        target: DownloadWindow,
+    ) -> EngineResult<DownloadWindowStatus> {
+        self.core.set_download_window(target)
+    }
     /// Read input progress, the shared download window and output under one lock.
     /// Safe inside event callbacks. Does not poll the writer or perform I/O.
     pub fn metrics(&self) -> EngineMetrics {

@@ -1,4 +1,4 @@
-import { run_continuous, profile_continuous } from '../../target/runtime/pkg/hls_engine_runtime_tests.js';
+import { run_continuous, profile_continuous, run_download_window } from '../../target/runtime/pkg/hls_engine_runtime_tests.js';
 export async function verify(memory) {
   let calls=0;
   const before=memory.buffer.byteLength;
@@ -15,4 +15,13 @@ export async function verify(memory) {
   }
   if(measurements.some(r=>r.retainedMappings>4||Number(r.peaks.queued_descriptors)>2))throw new Error('continuous budget exceeded');
   return {report,profile:{measurements,wasmBytesBefore:before,wasmBytesAfter:memory.buffer.byteLength,jsHeap:globalThis.process?.memoryUsage?.().heapUsed??globalThis.performance?.memory?.usedJSHeapSize??null},bridge:{promises:calls,wasmBytesBefore:before,wasmBytesAfter:memory.buffer.byteLength}};
+}
+
+export async function verifyWindow() {
+  const report = JSON.parse(await run_download_window());
+  const cases = Object.values(report.cases);
+  if (cases.length !== 4 || new Set(cases.map(c => c.hash)).size !== 1) {
+    throw new Error('download window output mismatch');
+  }
+  return {report, bridge: {cases: cases.length}};
 }

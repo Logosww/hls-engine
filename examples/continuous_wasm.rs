@@ -100,6 +100,12 @@ impl Recorder {
             .map_err(js)?;
         Ok(())
     }
+    /// Accept JSON so wasm-bindgen cannot silently wrap a JS number into a u32.
+    pub fn set_download_window(&self, json: String) -> std::result::Result<String, JsValue> {
+        let window: DownloadWindow = serde_json::from_str(&json).map_err(js)?;
+        let applied = self.handle.set_download_window(window).map_err(js)?;
+        serde_json::to_string(&applied).map_err(js)
+    }
     pub fn metrics(&self) -> std::result::Result<String, JsValue> {
         serde_json::to_string(&self.handle.metrics()).map_err(js)
     }

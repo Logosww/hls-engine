@@ -1,5 +1,6 @@
 use super::*;
 use crate::playlist::reconcile::{Declarations, metadata_bytes};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 pub(super) struct LaneState {
     pub id: InputId,
@@ -40,6 +41,13 @@ impl LaneState {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WindowActivity {
+    Idle,
+    Reading,
+    Closed,
+}
+
 pub(super) struct State {
     pub lanes: Vec<LaneState>,
     pub global_history: bool,
@@ -51,12 +59,26 @@ pub(super) struct State {
     pub queued: usize,
     pub metadata: usize,
     pub peaks: EnginePeaks,
+    pub window: DownloadWindow,
+    pub window_revision: u64,
+    pub window_activity: WindowActivity,
     pub downloads: EngineDownloadStats,
     pub bytes_written: u64,
     pub completed: VecDeque<EngineOutputReport>,
     // Publication wins cancellation, but a fallible checkpoint callback still
     // determines the terminal result. Do not expose Completed before it returns.
     pub published: bool,
+}
+impl State {
+    fn window_status(&self) -> DownloadWindowStatus {
+        let stats = self.downloads;
+        DownloadWindowStatus {
+            target: self.window,
+            revision: self.window_revision,
+            over_target: stats.in_flight + stats.ready > self.window.concurrency()
+                || stats.reserved_bytes > self.window.buffer_bytes(),
+        }
+    }
 }
 pub(super) struct Shared {
     pub inner: std::sync::Mutex<State>,
@@ -65,13 +87,17 @@ pub(super) struct Shared {
 }
 #[derive(Debug)]
 pub(super) struct Signal {
-    cancelled: std::sync::atomic::AtomicBool,
+    cancelled: AtomicBool,
+    // One writer consumes this hint. The target and reservations remain
+    // authoritative under Shared::inner, including after coalesced updates.
+    pub refill: AtomicBool,
     pub changed: tokio::sync::watch::Sender<()>,
 }
 impl Signal {
     pub fn new() -> Self {
         Self {
-            cancelled: std::sync::atomic::AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+            refill: AtomicBool::new(false),
             changed: tokio::sync::watch::channel(()).0,
         }
     }
@@ -79,13 +105,12 @@ impl Signal {
         self.changed.send_replace(());
     }
     pub fn mark_cancelled(&self) {
-        self.cancelled
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.cancelled.store(true, AtomicOrdering::Release);
     }
 }
 impl CancelToken for Signal {
     fn is_cancelled(&self) -> bool {
-        self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+        self.cancelled.load(AtomicOrdering::Acquire)
     }
     fn cancelled(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
@@ -107,10 +132,55 @@ impl ControlHandle {
     pub fn state(&self) -> EngineState {
         self.shared.inner.lock().unwrap().state
     }
+    pub fn set_download_window(
+        &self,
+        target: DownloadWindow,
+    ) -> EngineResult<DownloadWindowStatus> {
+        let mut state = self.shared.inner.lock().unwrap();
+        if state.window_activity == WindowActivity::Closed
+            || state.reason.is_some()
+            || self.shared.signal.is_cancelled()
+            || !matches!(
+                state.state,
+                EngineState::Preparing | EngineState::Running | EngineState::Paused
+            )
+        {
+            return Err(fail(EngineErrorKind::Closed));
+        }
+        target.validate(&self.shared.options.resources)?;
+        let old = state.window;
+        if old == target {
+            return Ok(state.window_status());
+        }
+        state.window_revision = state
+            .window_revision
+            .checked_add(1)
+            .ok_or_else(|| fail(EngineErrorKind::TimeOverflow))?;
+        state.window = target;
+        let status = state.window_status();
+        let grew =
+            target.concurrency() > old.concurrency() || target.buffer_bytes() > old.buffer_bytes();
+        let can_refill = grew
+            && state.window_activity == WindowActivity::Reading
+            && state.downloads.in_flight + state.downloads.ready < target.concurrency()
+            && state.downloads.reserved_bytes < target.buffer_bytes();
+        // Preserve a hint while paused. Resume supplies the wake in that case.
+        let signal = &self.shared.signal;
+        let requested = can_refill && !signal.refill.swap(true, AtomicOrdering::Release);
+        let wake = requested && !state.paused && !state.blocked;
+        drop(state);
+        if wake {
+            // SessionCore::wait subscribes before polling the load. Its existing
+            // notification also covers a resize from inside Source::poll.
+            signal.wake();
+        }
+        Ok(status)
+    }
     pub fn metrics(&self) -> EngineMetrics {
         let state = self.shared.inner.lock().unwrap();
         EngineMetrics {
             inputs: state.lanes.iter().map(|l| l.progress.clone()).collect(),
+            download_window: state.window_status(),
             downloads: state.downloads,
             bytes_written: state.bytes_written,
         }

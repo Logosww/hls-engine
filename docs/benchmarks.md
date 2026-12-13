@@ -140,8 +140,8 @@ live allocations rose by 200 bytes per mode. Every paired run produced the
 same event count and output length. These results characterize local processing
 and backpressure. Network and downstream bridge costs require separate tests.
 
-Run the candidate from the checkout with the following commands. To reproduce
-the control, copy `examples/metrics_budget.rs` into a 1.4.0 checkout, replace
+Run the candidate from the 1.5 checkout with the following commands. To reproduce
+the control, copy the 1.5 `examples/metrics_budget.rs` into a 1.4.0 checkout, replace
 `handle.metrics()` with `handle.progress()` and use the same commands.
 
 ```sh
@@ -149,4 +149,93 @@ cargo build --locked --release --no-default-features --example metrics_budget
 target/release/examples/metrics_budget idle
 target/release/examples/metrics_budget poll
 target/release/examples/metrics_budget slow
+```
+
+## Runtime download scheduling
+
+Local run before the pending-read optimization on 2026-12-13 using macOS
+27.3 arm64, rustc 1.100.0, release, no default features. The single-input workload above uses 2,048 clear AAC
+segments of 24,955 bytes each. Each process starts with four slots and 64 MiB.
+The periodic and frequent modes alternate between two slots / 32 MiB and
+four slots / 64 MiB inside commit callbacks. The source counts media reads,
+excluding MAPs. No sampler thread or artificial delay runs in these modes.
+
+After two warmups per mode, 12 rounds rotated the starting mode. Each
+measurement times the writer in a fresh process after snapshot admission.
+The Git checkout contains all 36 observations in
+`docs/benchmarks/download-window-2026-12-13.csv`.
+
+| Mode | Updates | Median MiB/s | Range MiB/s | Peak buffered bytes | Extra media reads |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fixed | 0 | 216.014 | 209.392–218.659 | 99,820 | 0 |
+| Every 64 commits | 32 | 216.850 | 210.784–218.684 | 99,820 | 0 |
+| Every commit | 2,048 | 216.862 | 214.135–218.074 | 99,820 | 0 |
+
+All runs produced 53,049,959 output bytes and 4,101 events. Median throughput
+differed by less than 0.4% from fixed, within the observed run-to-run spread.
+The initial four ready segments set the same peak in every run. This workload
+shows no measurable slowdown from frequent updates. Network latency, host
+policy, contention between writers and cross-input eviction can change costs.
+
+```sh
+cargo build --locked --release --no-default-features --example metrics_budget
+target/release/examples/metrics_budget fixed
+target/release/examples/metrics_budget periodic
+target/release/examples/metrics_budget frequent
+```
+
+### Expansion during a pending read
+
+Local comparison on 2026-12-13 using macOS 27.3 arm64, rustc 1.100.0,
+release, no default features, and the same RC lockfile for all three builds.
+The original RC scanned once per ordered demand. The experimental
+`recheck.patch` checked the revision under the session lock on each poll
+and waited for a natural wake. The current RC signals the waiting writer
+on growth and uses an atomic flag to skip unchanged scans.
+
+The checkout example `examples/window_admission.rs` uses four clear AAC
+fMP4 segments in memory. Source timers delay them by 250, 25, 250 and 25 ms
+respectively. In the pending case, the second read synchronously raises the
+target from two to four slots while holding the budget at 64 MiB. Times
+start just before the first writer poll. Total times include output to memory.
+Each cell is the median
+of six fresh processes per build and mode after one warmup.
+
+| Build | Fixed 2 total (ms) | Fixed 4 total (ms) | Pending 2 → 4 total (ms) | Third read starts after (ms), pending |
+| --- | ---: | ---: | ---: | ---: |
+| Original RC | 505.41 | 254.41 | 505.82 | 253.108 |
+| Experimental recheck | 505.67 | 254.38 | 279.71 | 27.242 |
+| Current RC | 505.36 | 254.09 | 254.20 | 0.111 |
+
+Each timed run started exactly four media reads and committed four segments.
+All normalized MP4 SHA-256 values matched. Signaling saved about 252 ms
+relative to the original RC in this workload, where the third read is slow
+and can overlap the first. No HTTP, SDK or JS bridge time is included.
+
+Two fixed-window controls used four slots. The first measured 500,000
+explicit polls per process with all four reads pending, a no-op waker and
+Tokio cooperative budgeting disabled for the writer. The second used the
+2,048-segment `metrics_budget fixed` workload above. Each column reports
+the median of 12 processes per build after two warmups. All comparisons
+rotated build order across rounds.
+
+| Build | ns per pending poll | Fixed MiB/s |
+| --- | ---: | ---: |
+| Original RC | 113.68 | 237.25 |
+| Experimental recheck | 116.39 | 236.94 |
+| Current RC | 115.65 | 237.96 |
+
+The current build cost about 2 ns more per repeated pending poll (+1.7%).
+The fixed throughput difference (+0.3%) was within the observed spread.
+All throughput runs had zero extra media reads and a 99,820-byte peak.
+Individual observations are in `docs/benchmarks/window-admission-2026-12-13.csv`
+in the Git checkout. To repeat one round, use the following commands.
+
+```sh
+cargo build --locked --release --no-default-features --example window_admission --example metrics_budget
+target/release/examples/window_admission fixed2
+target/release/examples/window_admission fixed4
+target/release/examples/window_admission pending
+target/release/examples/window_admission poll
+target/release/examples/metrics_budget fixed
 ```

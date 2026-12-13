@@ -1,10 +1,23 @@
 #[path = "../../support/continuous_runtime.rs"]
 mod suite;
 use crate::sample_corpus;
+use sample_corpus as sample;
+#[path = "../../support/download_window.rs"]
+mod download_window;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn window_suite() -> serde_json::Value {
+    futures::executor::block_on(download_window::run())
+}
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub async fn run_download_window() -> String {
+    download_window::run().await.to_string()
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn native_suite() -> String {
-    futures::executor::block_on(suite::run(std::sync::Arc::new(sample_corpus::Provider)))
-        .to_string()
+    futures::executor::block_on(suite::run(std::sync::Arc::new(sample::Provider))).to_string()
 }
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen(js_name=run_continuous)]
@@ -20,6 +33,7 @@ mod tests {
     #[test]
     fn continuous_profiles() {
         super::native_suite();
+        super::window_suite();
     }
 }
 

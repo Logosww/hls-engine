@@ -26,6 +26,7 @@ pub fn native_report() -> serde_json::Value {
         "subtitles": json(subtitles::native_suite()),
         "samples": json(samples::native_suite()),
         "continuous": json(continuous::native_suite()),
+        "download_window": continuous::window_suite(),
         "multitrack": json(multitrack::native_suite()),
     })
 }

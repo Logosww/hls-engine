@@ -55,7 +55,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let handle = session.handle();
     handle.accept_snapshot(&input, &snapshot)?;
     handle.end_input(&input)?;
+    let applied = handle.set_download_window(DownloadWindow::new(2, 32 << 20))?;
     let before = handle.metrics();
+    assert_eq!(*before.download_window(), applied);
     assert_eq!(before.inputs()[0].downloaded_bytes(), 0);
     #[cfg(feature = "serde")]
     println!("{}", serde_json::to_string(&before)?);

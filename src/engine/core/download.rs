@@ -1,5 +1,6 @@
 use super::*;
 use crate::crypto::key::KeyFuture;
+use std::sync::atomic::Ordering::{Acquire, Relaxed};
 use std::task::Poll;
 use zeroize::Zeroizing;
 
@@ -38,11 +39,11 @@ impl Downloads {
         }
     }
     pub(super) fn clear(&mut self) {
-        if self.slots.is_empty() {
-            return;
-        }
         {
-            let stats = &mut self.shared.inner.lock().unwrap().downloads;
+            // Close before dropping futures, including on writer abort or failure.
+            let mut state = self.shared.inner.lock().unwrap();
+            state.window_activity = WindowActivity::Closed;
+            let stats = &mut state.downloads;
             *stats = EngineDownloadStats {
                 peak_buffered_bytes: stats.peak_buffered_bytes,
                 ..Default::default()
@@ -51,9 +52,8 @@ impl Downloads {
         // A source future's destructor may re-enter the handle.
         self.slots.clear();
     }
-    fn remove(&mut self, index: usize) -> DownloadState {
+    fn remove(&mut self, index: usize, stats: &mut EngineDownloadStats) -> DownloadState {
         let slot = self.slots.remove(index);
-        let stats = &mut self.shared.inner.lock().unwrap().downloads;
         stats.reserved_bytes -= slot.reserved;
         match &slot.state {
             DownloadState::Pending(_) => stats.in_flight -= 1,
@@ -65,90 +65,129 @@ impl Downloads {
         slot.state
     }
 
-    fn reserved(&self) -> u64 {
-        self.slots.iter().map(|slot| slot.reserved).sum()
-    }
+    // The target check and reservation share the setter's lock. Only construct
+    // an inert future here. Its first poll and eventual drop must be unlocked.
     fn enqueue(
         &mut self,
         session: &SessionCore,
         input: usize,
-        descriptor: SegmentDescriptor,
+        request: ResourceRequest,
         reserved: u64,
-    ) -> EngineResult<()> {
-        let request =
-            ResourceRequest::from_descriptor(descriptor.clone(), false).map_err(resource_error)?;
+        stats: &mut EngineDownloadStats,
+    ) {
         let resources = session.resources.clone();
         let source = session.sources[input].0.clone();
         self.slots.push(Download {
-            descriptor,
+            descriptor: request.segment().clone(),
             reserved,
             state: DownloadState::Pending(std::sync::Mutex::new(Box::pin(async move {
                 resources.download(source, &request).await
             }))),
         });
-        // Admission has already checked the combined reservation against the limit.
-        let stats = &mut self.shared.inner.lock().unwrap().downloads;
         stats.in_flight += 1;
         stats.reserved_bytes += reserved;
+    }
+
+    fn fits(&self, state: &State, reserved: u64) -> bool {
+        let target = state.window;
+        target.concurrency() > 1
+            && self.slots.len() < target.concurrency()
+            && target
+                .buffer_bytes()
+                .checked_sub(state.downloads.reserved_bytes)
+                .is_some_and(|remaining| reserved <= remaining)
+    }
+
+    fn prefetch(&mut self, session: &SessionCore, input: usize, initial: bool) -> EngineResult<()> {
+        // A hit remains consumable even above both limits. Recheck each new
+        // reservation, since another handle can resize between candidates.
+        for index in 0.. {
+            let mut state = session.shared.inner.lock().unwrap();
+            session.check()?;
+            let suspended = state.paused || state.blocked;
+            if index == 0 {
+                // Arm and acknowledge under the setter lock. Any later growth
+                // queues another pass, even during a reentrant Source poll.
+                state.window_activity = WindowActivity::Reading;
+                if !suspended {
+                    self.shared.signal.refill.store(false, Relaxed);
+                }
+            }
+            if suspended
+                || (!initial && state.reason.is_some())
+                || index >= state.window.concurrency()
+                || self.slots.len() >= state.window.concurrency()
+            {
+                break;
+            }
+            let Some(candidate) = state.lanes[input].queue.get(index) else {
+                break;
+            };
+            if candidate.gap() || self.slots.iter().any(|slot| slot.descriptor == *candidate) {
+                continue;
+            }
+            // Defer a future descriptor's validation error to ordered consumption.
+            let Ok(request) = ResourceRequest::from_descriptor(candidate.clone(), false) else {
+                break;
+            };
+            let Ok(reserved) = session.options.resources.request_size(&request) else {
+                break;
+            };
+            if !self.fits(&state, reserved) {
+                break;
+            }
+            self.enqueue(session, input, request, reserved, &mut state.downloads);
+        }
         Ok(())
     }
+
+    /// None hands the current demand to the serial path. The single writer
+    /// finishes that read before it can open another window.
     pub(super) async fn read(
         &mut self,
         session: &SessionCore,
         input: usize,
-        descriptor: &SegmentDescriptor,
-    ) -> EngineResult<Zeroizing<Vec<u8>>> {
-        let limit = session.options.limits.download_bytes;
+        request: &ResourceRequest,
+    ) -> EngineResult<Option<Zeroizing<Vec<u8>>>> {
+        let descriptor = request.segment();
         if !self.slots.iter().any(|slot| slot.descriptor == *descriptor) {
-            let request = ResourceRequest::from_descriptor(descriptor.clone(), false)
-                .map_err(resource_error)?;
-            let reserved = session
-                .options
-                .resources
-                .request_size(&request)
-                .map_err(resource_error)?;
-            // A different input may need the window currently occupied by
-            // speculative reads. Demand always takes priority and cannot wait
-            // for consumption of another lane's buffered media.
-            while self.slots.len() >= session.options.download_concurrency
-                || reserved > limit - self.reserved()
-            {
-                self.remove(self.slots.len() - 1);
+            loop {
+                let mut state = session.shared.inner.lock().unwrap();
+                session.check()?;
+                if state.window.concurrency() == 1 && self.slots.is_empty() {
+                    return Ok(None);
+                }
+                let reserved = session
+                    .options
+                    .resources
+                    .request_size(request)
+                    .map_err(resource_error)?;
+                if self.fits(&state, reserved) {
+                    self.enqueue(
+                        session,
+                        input,
+                        request.clone(),
+                        reserved,
+                        &mut state.downloads,
+                    );
+                    break;
+                }
+                // Only a missing demand may evict speculative work. A valid
+                // parallel target always fits one resource in an empty window.
+                let evicted = self.remove(self.slots.len() - 1, &mut state.downloads);
+                drop(state);
+                drop(evicted);
             }
-            self.enqueue(session, input, descriptor.clone(), reserved)?;
         }
-        // Keep full immutable descriptors as identities, including generation,
-        // encryption declarations and byte ranges. Mutable URLs are insufficient.
-        let candidates = {
-            let state = session.shared.inner.lock().unwrap();
-            state.lanes[input]
-                .queue
-                .iter()
-                .take(session.options.download_concurrency)
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        for candidate in candidates {
-            if self.slots.len() >= session.options.download_concurrency {
-                break;
-            }
-            if candidate.gap() || self.slots.iter().any(|slot| slot.descriptor == candidate) {
-                continue;
-            }
-            let request = ResourceRequest::from_descriptor(candidate.clone(), false)
-                .map_err(resource_error)?;
-            // A future descriptor's admission error belongs to its consumption
-            // position, so it must not prevent earlier media from committing.
-            let Ok(reserved) = session.options.resources.request_size(&request) else {
-                break;
-            };
-            if reserved > limit - self.reserved() {
-                break;
-            }
-            self.enqueue(session, input, candidate, reserved)?;
-        }
+
+        let mut initial = true;
         std::future::poll_fn(|cx| {
+            if initial || self.shared.signal.refill.load(Acquire) {
+                self.prefetch(session, input, initial)?;
+                initial = false;
+            }
             for slot in &mut self.slots {
+                session.check()?;
                 if let DownloadState::Pending(future) = &mut slot.state
                     && let Poll::Ready(result) = future.get_mut().unwrap().as_mut().poll(cx)
                 {
@@ -167,10 +206,15 @@ impl Downloads {
                 .position(|slot| slot.descriptor == *descriptor)
                 .expect("demanded download is retained");
             if matches!(self.slots[index].state, DownloadState::Ready(_)) {
-                let DownloadState::Ready(result) = self.remove(index) else {
+                let slot = {
+                    let mut state = session.shared.inner.lock().unwrap();
+                    state.window_activity = WindowActivity::Idle;
+                    self.remove(index, &mut state.downloads)
+                };
+                let DownloadState::Ready(result) = slot else {
                     unreachable!()
                 };
-                Poll::Ready(result.map_err(resource_error))
+                Poll::Ready(result.map(Some).map_err(resource_error))
             } else {
                 Poll::Pending
             }

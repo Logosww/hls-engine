@@ -8,10 +8,45 @@ macro_rules! fields {
         map.end()
     }};
 }
+// The portable bridge uses a JSON number representable by wasm32 for slots.
+// Byte budgets and revisions retain the full u64 range as decimal strings.
+impl Serialize for DownloadWindow {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let concurrency = u32::try_from(self.concurrency()).map_err(serde::ser::Error::custom)?;
+        fields!(self,s,"DownloadWindow","concurrency"=>concurrency,"buffer_bytes"=>self.buffer_bytes().to_string())
+    }
+}
+impl<'de> serde::Deserialize<'de> for DownloadWindow {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Target {
+            concurrency: u32,
+            buffer_bytes: String,
+        }
+        let target = Target::deserialize(d)?;
+        if !target.buffer_bytes.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(serde::de::Error::custom("expected decimal buffer_bytes"));
+        }
+        let bytes = target
+            .buffer_bytes
+            .parse::<u64>()
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self::new(target.concurrency as usize, bytes))
+    }
+}
+impl Serialize for DownloadWindowStatus {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let concurrency = u32::try_from(self.concurrency()).map_err(serde::ser::Error::custom)?;
+        fields!(self,s,"DownloadWindowStatus","revision"=>self.revision().to_string(),
+            "concurrency"=>concurrency,"buffer_bytes"=>self.buffer_bytes().to_string(),
+            "over_target"=>self.over_target())
+    }
+}
 impl Serialize for EngineMetrics {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         fields!(self,s,"EngineMetrics","scope"=>self.scope(),"inputs"=>self.inputs,
-            "downloads"=>self.downloads,"bytes_written"=>self.bytes_written.to_string())
+            "download_window"=>self.download_window,"downloads"=>self.downloads,"bytes_written"=>self.bytes_written.to_string())
     }
 }
 impl Serialize for EngineDownloadStats {
@@ -143,6 +178,11 @@ mod tests {
         );
         let metrics = EngineMetrics {
             inputs: vec![input],
+            download_window: DownloadWindowStatus {
+                revision: wide,
+                target: DownloadWindow::new(4, u64::MAX),
+                over_target: false,
+            },
             downloads: EngineDownloadStats {
                 peak_buffered_bytes: wide,
                 ..Default::default()
@@ -155,5 +195,33 @@ mod tests {
         assert_eq!(value["inputs"][0]["map_bytes"], wide.to_string());
         assert_eq!(value["downloads"]["peak_buffered_bytes"], wide.to_string());
         assert_eq!(value["bytes_written"], wide.to_string());
+        assert_eq!(
+            value["download_window"],
+            serde_json::json!({
+                "revision": wide.to_string(), "concurrency": 4,
+                "buffer_bytes": u64::MAX.to_string(), "over_target": false
+            })
+        );
+    }
+
+    #[test]
+    fn portable_window_rejects_truncation() {
+        let target = DownloadWindow::new(u32::MAX as usize, u64::MAX);
+        let value = serde_json::to_value(target).unwrap();
+        assert_eq!(
+            serde_json::from_value::<DownloadWindow>(value).unwrap(),
+            target
+        );
+        for text in [
+            r#"{"concurrency":4294967296,"buffer_bytes":"1"}"#,
+            r#"{"concurrency":1.5,"buffer_bytes":"1"}"#,
+            r#"{"concurrency":1,"buffer_bytes":"18446744073709551616"}"#,
+            r#"{"concurrency":1,"buffer_bytes":9007199254740993}"#,
+            r#"{"concurrency":1,"buffer_bytes":"+1"}"#,
+        ] {
+            assert!(serde_json::from_str::<DownloadWindow>(text).is_err());
+        }
+        #[cfg(target_pointer_width = "64")]
+        assert!(serde_json::to_value(DownloadWindow::new(usize::MAX, 1)).is_err());
     }
 }

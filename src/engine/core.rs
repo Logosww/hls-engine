@@ -83,6 +83,9 @@ impl SessionCore {
                 queued: 0,
                 metadata: 0,
                 peaks: EnginePeaks::default(),
+                window: options.initial_window(),
+                window_revision: 0,
+                window_activity: WindowActivity::Idle,
                 downloads: EngineDownloadStats::default(),
                 bytes_written: 0,
                 completed: VecDeque::new(),
@@ -154,8 +157,10 @@ impl SessionCore {
             state.state = value;
             changed
         };
-        self.shared.signal.wake();
         if changed {
+            // A paused writer subscribes to this signal itself. Repeatedly
+            // announcing the same state would keep its wait loop runnable.
+            self.shared.signal.wake();
             self.emit(EngineEvent::State(value))?;
         }
         Ok(())

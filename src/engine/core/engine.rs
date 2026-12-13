@@ -175,10 +175,8 @@ impl SessionCore {
                     .map_err(resource_error)?
                     .with_packed(self.multi.is_some());
                 let downloaded = match &mut mode {
-                    LoadMode::Consume(downloads) if self.options.download_concurrency > 1 => {
-                        Some(downloads.read(self, input, descriptor).await?)
-                    }
-                    _ => None,
+                    LoadMode::Consume(downloads) => downloads.read(self, input, &request).await?,
+                    LoadMode::Replay(_) => None,
                 };
                 let bytes = self
                     .resources

@@ -228,7 +228,7 @@ impl Default for EngineLimits {
     }
 }
 impl EngineLimits {
-    /// Maximum reserved bytes for in-flight and ready, unconsumed media downloads.
+    /// Initial reservation budget across pending and ready media downloads.
     pub fn download_buffer_bytes(&self) -> u64 {
         self.download_bytes
     }
@@ -322,7 +322,7 @@ impl Default for EngineOptions {
     }
 }
 impl EngineOptions {
-    /// Maximum in-flight plus ready media downloads across this operation.
+    /// Initial admission limit for in-flight plus ready media downloads.
     /// Defaults to four. The download byte budget can reduce effective concurrency.
     pub fn with_download_concurrency(mut self, concurrency: usize) -> Self {
         self.download_concurrency = concurrency;
@@ -432,13 +432,13 @@ impl EngineOptions {
         self.event = Some(event);
         self
     }
+    pub(super) fn initial_window(&self) -> DownloadWindow {
+        DownloadWindow::new(self.download_concurrency, self.limits.download_bytes)
+    }
     pub(super) fn validate(&self, inputs: usize) -> EngineResult<()> {
         let b = &self.limits;
-        if self.download_concurrency == 0
-            || b.download_bytes == 0
-            || (self.download_concurrency > 1
-                && b.download_bytes < self.resources.max_resource_bytes())
-            || b.descriptors == 0
+        self.initial_window().validate(&self.resources)?;
+        if b.descriptors == 0
             || b.metadata == 0
             || b.history == 0
             || b.samples == 0
@@ -531,6 +531,63 @@ pub(super) struct SessionBytes {
     pub map: u64,
 }
 
+/// Session-wide admission target for raw media. Validated when applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadWindow {
+    concurrency: usize,
+    buffer_bytes: u64,
+}
+impl DownloadWindow {
+    pub const fn new(concurrency: usize, buffer_bytes: u64) -> Self {
+        Self {
+            concurrency,
+            buffer_bytes,
+        }
+    }
+    pub fn concurrency(&self) -> usize {
+        self.concurrency
+    }
+    pub fn buffer_bytes(&self) -> u64 {
+        self.buffer_bytes
+    }
+    pub(super) fn validate(self, resources: &ResourceOptions) -> EngineResult<()> {
+        if self.concurrency == 0
+            || self.buffer_bytes == 0
+            || (self.concurrency > 1 && self.buffer_bytes < resources.max_resource_bytes())
+        {
+            return Err(fail(EngineErrorKind::InvalidOptions));
+        }
+        Ok(())
+    }
+}
+
+/// Target and actual excess at the instant of an update or metrics query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadWindowStatus {
+    pub(super) target: DownloadWindow,
+    pub(super) revision: u64,
+    pub(super) over_target: bool,
+}
+impl DownloadWindowStatus {
+    pub fn target(&self) -> DownloadWindow {
+        self.target
+    }
+    pub fn concurrency(&self) -> usize {
+        self.target.concurrency()
+    }
+    pub fn buffer_bytes(&self) -> u64 {
+        self.target.buffer_bytes()
+    }
+    /// Starts at zero in every session. Only a changed target advances it.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    /// True only when occupancy exceeds either target. Equality is allowed.
+    pub fn over_target(&self) -> bool {
+        self.over_target
+    }
+}
+
 /// Shared speculative media window across all inputs. Serial reads bypass it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EngineDownloadStats {
@@ -566,6 +623,7 @@ impl EngineDownloadStats {
 /// Owned snapshot from one instant. Input byte counters saturate at u64::MAX.
 #[derive(Debug, Clone)]
 pub struct EngineMetrics {
+    pub(super) download_window: DownloadWindowStatus,
     pub(super) inputs: Vec<EngineInputProgress>,
     pub(super) downloads: EngineDownloadStats,
     pub(super) bytes_written: u64,
@@ -577,6 +635,9 @@ impl EngineMetrics {
     }
     pub fn inputs(&self) -> &[EngineInputProgress] {
         &self.inputs
+    }
+    pub fn download_window(&self) -> &DownloadWindowStatus {
+        &self.download_window
     }
     pub fn downloads(&self) -> &EngineDownloadStats {
         &self.downloads

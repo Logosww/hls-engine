@@ -364,13 +364,19 @@ async fn cancellation_and_dropping_writer_release_all_downloads() {
                 let (mut probe, snapshot) = fixture();
                 probe.stall = true;
                 let observed = probe.observed.clone();
-                let session = session(Arc::new(probe), &snapshot, options(4, 4), None);
+                let session = session(Arc::new(probe), &snapshot, options(2, 4), None);
                 let handle = session.handle();
                 let task = tokio::task::spawn_local(async move {
                     session
                         .into_bytes(8 * 1024 * 1024, OutputFormat::FragmentedMp4)
                         .await
                 });
+                wait_started(&observed, 2).await;
+                // No read can finish. Only the control update can wake the
+                // writer to fill the rest of the window.
+                handle
+                    .set_download_window(DownloadWindow::new(4, 4 * CAP))
+                    .unwrap();
                 wait_started(&observed, 4).await;
                 assert_eq!(observed.active.load(Ordering::SeqCst), 4);
                 if cancel {
@@ -427,6 +433,14 @@ async fn blocked_output_does_not_refill_the_download_window() {
                 .unwrap();
             let before = observed.started.lock().unwrap().len();
             let frozen = handle.metrics();
+            let applied = handle
+                .set_download_window(DownloadWindow::new(1, 1))
+                .unwrap();
+            assert!(applied.over_target());
+            assert_eq!(handle.metrics().downloads(), frozen.downloads());
+            handle
+                .set_download_window(DownloadWindow::new(6, 6 * CAP))
+                .unwrap();
             assert_eq!(frozen.inputs()[0].downloaded_bytes(), media_len(0..1));
             assert_eq!(frozen.inputs()[0].committed_bytes(), 0);
             assert_eq!(frozen.downloads().reserved_bytes(), 2 * CAP);
@@ -523,12 +537,59 @@ async fn checkpoint_replays_prefetched_uncommitted_segments() {
     assert_eq!(source.observed.active.load(Ordering::SeqCst), 0);
     let checkpoint =
         EngineCheckpoint::from_bytes(&latest.lock().unwrap().take().unwrap().to_bytes()).unwrap();
-    // Download concurrency is operational and may change across recovery.
-    let report = session(source, &snapshot, options(2, 2), Some(checkpoint))
+    let partial = path.with_extension("mp4.hls-partial");
+    let prefix = std::fs::read(&partial).unwrap();
+    assert_eq!(prefix.len() as u64, checkpoint.bytes_written());
+    std::io::Write::write_all(
+        &mut std::fs::OpenOptions::new()
+            .append(true)
+            .open(&partial)
+            .unwrap(),
+        b"uncommitted tail",
+    )
+    .unwrap();
+    let holder = Arc::new(Mutex::new(None::<EngineHandle>));
+    let callback = holder.clone();
+    let configured = options(2, 2).with_on_event(Arc::new(move |event| {
+        if let EngineEvent::Committed { input, .. } = event {
+            let guard = callback.lock().unwrap();
+            let h = guard.as_ref().unwrap();
+            match input.committed() {
+                2 => assert!(
+                    h.set_download_window(DownloadWindow::new(1, 1))
+                        .unwrap()
+                        .over_target()
+                ),
+                3 => assert_eq!(
+                    h.set_download_window(DownloadWindow::new(4, 4 * CAP))
+                        .unwrap()
+                        .revision(),
+                    2
+                ),
+                _ => {}
+            }
+        }
+    }));
+    source.observed.started.lock().unwrap().clear();
+    let resumed = session(source.clone(), &snapshot, configured, Some(checkpoint));
+    let handle = resumed.handle();
+    *holder.lock().unwrap() = Some(handle.clone());
+    assert_eq!(handle.metrics().download_window().revision(), 0);
+    assert_eq!(
+        handle.metrics().downloads(),
+        &EngineDownloadStats::default()
+    );
+    let report = resumed
         .write_recoverable_to_file(&path, RecoveryOptions::new(Arc::new(|_| Ok(()))))
         .await
         .unwrap();
     assert_eq!(report.media().inputs()[0].committed(), 6);
+    assert_eq!(handle.metrics().download_window().revision(), 2);
+    assert_eq!(
+        *source.observed.started.lock().unwrap(),
+        (1..6).map(|i| format!("/seg{i}.ts")).collect::<Vec<_>>()
+    );
+    assert!(std::fs::read(&path).unwrap().starts_with(&prefix));
     // Only segment 0 reached ordered consumption before the interruption.
     assert_eq!(
         report.media().inputs()[0].downloaded_bytes(),
@@ -1004,4 +1065,144 @@ async fn short_range_does_not_reach_ordered_consumption() {
         let input = &handle.progress()[0];
         assert_eq!((input.downloaded_bytes(), input.committed_bytes()), (0, 0));
     }
+}
+
+#[path = "support/download_window.rs"]
+mod download_window;
+
+#[tokio::test]
+async fn runtime_window_admission() {
+    download_window::run().await;
+}
+
+#[tokio::test]
+async fn cloned_handles_order_updates_without_affecting_other_sessions_or_probe() {
+    let (source, snapshot) = fixture();
+    let source = Arc::new(source);
+    let one = session(source.clone(), &snapshot, options(2, 2), None);
+    let two = session(source.clone(), &snapshot, options(4, 4), None);
+    let h = one.handle();
+    let independent = two.handle();
+    let mut writer = Box::pin(output(one));
+    assert!(futures_util::poll!(&mut writer).is_pending());
+    let (input, playlist) = sample::input("fmp4_avc_clear", "probe");
+    let barrier = Arc::new(std::sync::Barrier::new(3));
+    let workers = [3, 5].map(|n| {
+        let handle = h.clone();
+        let ready = barrier.clone();
+        std::thread::spawn(move || {
+            ready.wait();
+            (1..=1000)
+                .map(|i| {
+                    let target = DownloadWindow::new(n, n as u64 * CAP + i);
+                    let applied = handle.set_download_window(target).unwrap();
+                    assert_eq!(applied.target(), target);
+                    let snapshot = handle.metrics();
+                    let status = snapshot.download_window();
+                    assert!(status.revision() >= applied.revision());
+                    assert_eq!(status.buffer_bytes() / CAP, status.concurrency() as u64);
+                    applied
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+    barrier.wait();
+    let (probed, other) = tokio::join!(probe(ProbeRequest::new(input, playlist)), output(two));
+    assert_eq!(probed.unwrap().status, ProbeStatus::Complete);
+    assert_eq!(independent.metrics().download_window().revision(), 0);
+    let mut changes = workers
+        .into_iter()
+        .flat_map(|worker| worker.join().unwrap())
+        .collect::<Vec<_>>();
+    changes.sort_by_key(DownloadWindowStatus::revision);
+    for (i, change) in changes.iter().enumerate() {
+        assert_eq!(change.revision(), i as u64 + 1);
+    }
+    assert_eq!(changes.last().unwrap(), h.metrics().download_window());
+    assert_eq!(sample::canonical(writer.await), sample::canonical(other));
+}
+
+// The first poll may change the target after later slots have been reserved.
+// Destructors must also be able to query and attempt updates on writer drop.
+#[tokio::test]
+async fn reentrant_source_and_concurrent_writer_drop() {
+    #[derive(Default)]
+    struct Reentrant {
+        control: std::sync::OnceLock<EngineHandle>,
+        starts: AtomicUsize,
+        closed: AtomicUsize,
+    }
+    impl std::fmt::Debug for Reentrant {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Reentrant")
+        }
+    }
+    struct Pending<'a>(&'a Reentrant);
+    impl Drop for Pending<'_> {
+        fn drop(&mut self) {
+            let h = self.0.control.get().unwrap();
+            assert_released(h.metrics().downloads());
+            if h.set_download_window(DownloadWindow::new(1, 1))
+                .is_err_and(|e| e.kind() == EngineErrorKind::Closed)
+            {
+                self.0.closed.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+    impl Source for Reentrant {
+        fn read_text<'a>(
+            &'a self,
+            _: &'a SourceLocation,
+        ) -> Pin<Box<dyn Future<Output = SourceResult<TextResource>> + Send + 'a>> {
+            unreachable!()
+        }
+        fn read_bytes<'a>(
+            &'a self,
+            _: &'a SourceLocation,
+            _: Option<&'a ByteRange>,
+        ) -> Pin<Box<dyn Future<Output = SourceResult<Vec<u8>>> + Send + 'a>> {
+            Box::pin(async move {
+                let _pending = Pending(self);
+                if self.starts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let h = self.control.get().unwrap();
+                    assert_eq!(h.metrics().downloads().in_flight(), 4);
+                    assert!(
+                        h.set_download_window(DownloadWindow::new(1, 1))
+                            .unwrap()
+                            .over_target()
+                    );
+                }
+                std::future::pending().await
+            })
+        }
+    }
+    let (_, snapshot) = fixture();
+    let source = Arc::new(Reentrant::default());
+    let s = session(source.clone(), &snapshot, options(4, 4), None);
+    let h = s.handle();
+    source.control.get_or_init(|| h.clone());
+    let mut run = Box::pin(output(s));
+    assert!(futures_util::poll!(&mut run).is_pending());
+    assert_eq!(source.starts.load(Ordering::SeqCst), 4);
+    let start = Arc::new(std::sync::Barrier::new(2));
+    let ready = start.clone();
+    let other = h.clone();
+    let update = std::thread::spawn(move || {
+        ready.wait();
+        other.set_download_window(DownloadWindow::new(2, 2 * CAP))
+    });
+    start.wait();
+    drop(run);
+    let expected = match update.join().unwrap() {
+        Ok(status) => {
+            assert_eq!(status.revision(), 2);
+            status.target()
+        }
+        Err(error) => {
+            assert_eq!(error.kind(), EngineErrorKind::Closed);
+            DownloadWindow::new(1, 1)
+        }
+    };
+    assert_eq!(h.metrics().download_window().target(), expected);
+    assert_eq!(source.closed.load(Ordering::SeqCst), 4);
 }
